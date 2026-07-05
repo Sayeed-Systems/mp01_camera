@@ -1,0 +1,42 @@
+camera_node:
+  ros__parameters:
+    stereo_rigs:
+      front:
+        enabled: true
+        interface: "usb"
+        device_index: 0        # fallback only — see device_name_match below
+        device_name_match: "3D Global Shutter Camera"
+        width: 1280
+        height: 480
+        fps: 60
+        split_mode: "horizontal"
+        frame_id_left: "front_left_camera"
+        frame_id_right: "front_right_camera"
+        topic_namespace: "/camera/front"
+        calibration_file: ""
+
+      landing:
+        enabled: false
+        interface: "usb"
+        device_index: 1
+        width: 1280
+        height: 480
+        fps: 30
+        split_mode: "horizontal"
+        frame_id_left: "landing_left_camera"
+        frame_id_right: "landing_right_camera"
+        topic_namespace: "/camera/landing"
+        calibration_file: ""
+
+      rear:
+        enabled: false
+        interface: "usb"
+        device_index: 2
+        width: 1280
+        height: 480
+        fps: 30
+        split_mode: "horizontal"
+        frame_id_left: "rear_left_camera"
+        frame_id_right: "rear_right_camera"
+        topic_namespace: "/camera/rear"
+        calibration_file: ""

@@ -1,0 +1,77 @@
+digraph mp01_camera_architecture {
+  rankdir=TB;
+  bgcolor="#0d1210";
+  fontname="Helvetica";
+  fontcolor="#eaf0ed";
+  labelloc="t";
+  label="mp01_camera — Layered Architecture";
+  fontsize=22;
+  pad=0.4;
+  nodesep=0.45;
+  ranksep=0.55;
+  splines=ortho;
+
+  node [fontname="Helvetica", fontsize=13, style="filled,rounded", shape=box,
+        fontcolor="#0d1210", penwidth=0];
+  edge [fontname="Helvetica", fontsize=11, color="#82998f", fontcolor="#c8d6d0",
+        arrowsize=0.8, penwidth=1.4];
+
+  subgraph cluster_ros {
+    label="ROS LAYER  (rclpy, topics, params, threads, watchdogs)";
+    fontcolor="#e8a33d"; color="#e8a33d"; style="rounded"; penwidth=1.6;
+    margin=16;
+
+    CameraNode [label="CameraNode\n(camera_node)", fillcolor="#e8a33d"];
+    ViewerNode [label="CameraViewerNode\n(camera_viewer_node)", fillcolor="#e8a33d"];
+    StreamNode [label="StreamServerNode\n(stream_server_node)", fillcolor="#e8a33d"];
+  }
+
+  subgraph cluster_orchestration {
+    label="ORCHESTRATION  (no ROS awareness)";
+    fontcolor="#4ade80"; color="#4ade80"; style="rounded"; penwidth=1.6;
+    margin=16;
+
+    CameraManager [label="CameraManager\nlifecycle · thread-safe registry", fillcolor="#4ade80"];
+    Diagnostics [label="Diagnostics\nsliding-window FPS / drops", fillcolor="#4ade80"];
+  }
+
+  subgraph cluster_domain {
+    label="DOMAIN  (no ROS, no hardware knowledge)";
+    fontcolor="#5eead4"; color="#5eead4"; style="rounded"; penwidth=1.6;
+    margin=16;
+
+    StereoCamera [label="StereoCamera\ncapture → split → status", fillcolor="#5eead4"];
+    ImagePublisher [label="ImagePublisher\nnumpy → sensor_msgs/Image", fillcolor="#5eead4"];
+    Calibration [label="CalibrationLoader\nStereoCalibration", fillcolor="#5eead4"];
+  }
+
+  subgraph cluster_driver {
+    label="DRIVER  (hardware-specific, behind one interface)";
+    fontcolor="#f472b6"; color="#f472b6"; style="rounded"; penwidth=1.6;
+    margin=16;
+
+    CameraInterface [label="CameraInterface  (ABC)\ninitialize · capture · release · is_alive",
+                      fillcolor="#eef2f0", shape=box, style="filled,rounded,dashed"];
+    CameraFactory [label="CameraFactory\nregistration table", fillcolor="#f472b6"];
+    USBCamera [label="USBCamera\nV4L2 / OpenCV — in real use", fillcolor="#f472b6"];
+    OtherDrivers [label="CSICamera · DatasetCamera\nROSBagCamera", fillcolor="#e2e8e5",
+                  fontcolor="#5b6e66"];
+  }
+
+  CameraNode -> CameraManager [label="owns"];
+  CameraNode -> Diagnostics [label="owns"];
+  CameraNode -> ImagePublisher [label="owns (1 per rig)"];
+  CameraManager -> StereoCamera [label="owns (1 per rig)"];
+  CameraManager -> CameraFactory [label="builds drivers via"];
+  CameraManager -> Calibration [label="loads via"];
+  StereoCamera -> CameraInterface [label="owns"];
+  CameraFactory -> CameraInterface [label="constructs"];
+  CameraFactory -> USBCamera [style=dashed, color="#5b6e66"];
+  CameraFactory -> OtherDrivers [style=dashed, color="#5b6e66"];
+  USBCamera -> CameraInterface [label="implements", style=dashed, arrowhead=empty];
+
+  ViewerNode -> CameraNode [label="subscribes to topics", style=dotted, constraint=false,
+                            color="#8fa39a", fontcolor="#8fa39a"];
+  StreamNode -> CameraNode [label="subscribes to topics", style=dotted, constraint=false,
+                            color="#8fa39a", fontcolor="#8fa39a"];
+}

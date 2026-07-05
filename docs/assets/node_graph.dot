@@ -1,0 +1,69 @@
+digraph mp01_camera_node_graph {
+  rankdir=LR;
+  bgcolor="#0d1210";
+  fontname="Helvetica";
+  fontcolor="#eaf0ed";
+  labelloc="t";
+  label="mp01_camera — ROS Computation Graph (front rig)";
+  fontsize=22;
+  pad=0.4;
+  nodesep=0.5;
+  ranksep=0.9;
+  splines=ortho;
+
+  node [fontname="Helvetica", fontsize=13, style="filled,rounded", shape=box,
+        fontcolor="#0d1210", penwidth=0];
+  edge [fontname="Helvetica", fontsize=11, color="#82998f", fontcolor="#c8d6d0",
+        arrowsize=0.8, penwidth=1.4];
+
+  Hardware [label="3D Global Shutter Camera\n/dev/video0 · USB / V4L2 / MJPG", shape=box3d,
+            fillcolor="#eef2f0", fontcolor="#0d1210"];
+
+  CameraNode [label="camera_node\n(acquisition)", fillcolor="#e8a33d"];
+
+  subgraph cluster_topics {
+    label="TOPICS";
+    fontcolor="#82998f"; color="#24322c"; style="rounded"; penwidth=1.2;
+    margin=14;
+
+    LeftImg [label="/camera/front/left/image_raw\nsensor_msgs/Image", shape=note,
+             fillcolor="#5eead4", fontsize=11];
+    RightImg [label="/camera/front/right/image_raw\nsensor_msgs/Image", shape=note,
+              fillcolor="#5eead4", fontsize=11];
+    LeftInfo [label="/camera/front/left/camera_info\nsensor_msgs/CameraInfo *", shape=note,
+              fillcolor="#2a3b36", fontcolor="#8fa39a", fontsize=11];
+    RightInfo [label="/camera/front/right/camera_info\nsensor_msgs/CameraInfo *", shape=note,
+               fillcolor="#2a3b36", fontcolor="#8fa39a", fontsize=11];
+  }
+
+  ViewerNode [label="camera_viewer_node\ncv2.imshow window", fillcolor="#e8a33d"];
+  StreamNode [label="stream_server_node\nMJPEG over HTTP", fillcolor="#e8a33d"];
+
+  Display [label="Native display\n($DISPLAY required)", shape=box3d,
+           fillcolor="#eef2f0", fontcolor="#0d1210"];
+  Browser [label="Any web browser\nhttp://host:8080/", shape=box3d,
+           fillcolor="#eef2f0", fontcolor="#0d1210"];
+  Downstream [label="mp01_perception\n(future — rectify · disparity · depth)",
+              fillcolor="#2a3b36", fontcolor="#8fa39a", style="filled,rounded,dashed"];
+
+  Hardware -> CameraNode [label="capture()"];
+  CameraNode -> LeftImg;
+  CameraNode -> RightImg;
+  CameraNode -> LeftInfo;
+  CameraNode -> RightInfo;
+
+  LeftImg -> ViewerNode;
+  RightImg -> ViewerNode;
+  LeftImg -> StreamNode;
+  RightImg -> StreamNode;
+  LeftImg -> Downstream [style=dashed, color="#5b6e66"];
+  RightImg -> Downstream [style=dashed, color="#5b6e66"];
+  LeftInfo -> Downstream [style=dashed, color="#5b6e66"];
+  RightInfo -> Downstream [style=dashed, color="#5b6e66"];
+
+  ViewerNode -> Display;
+  StreamNode -> Browser;
+
+  legend [shape=plaintext, fontcolor="#5b6e66", fontsize=10,
+          label="* camera_info only publishes once calibration_file is set in camera.yaml"];
+}

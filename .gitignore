@@ -1,0 +1,25 @@
+# colcon build artifacts (these live one level up in a real workspace,
+# but ignored here too in case this package is ever built in-place)
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.eggs/
+
+# Test artifacts
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
