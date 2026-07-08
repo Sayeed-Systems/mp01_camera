@@ -33,6 +33,8 @@ def generate_launch_description():
             ],
             output='screen',
             emulate_tty=True,
+            respawn=True,
+            respawn_delay=1.0,
         ),
         Node(
             package='mp01_camera',

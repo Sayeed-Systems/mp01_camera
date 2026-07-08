@@ -14,9 +14,7 @@ import time
 
 @dataclass(slots=True)
 class StereoFrame:
-    """
-    Standard stereo frame exchanged throughout the MP-01 system.
-    """
+    """Standard stereo frame exchanged throughout the MP-01 system."""
 
     # Camera Information
     camera_name: str
@@ -44,26 +42,17 @@ class StereoFrame:
 
     @property
     def resolution(self):
-        """
-        Returns:
-            (width, height)
-        """
+        """Return the (width, height) resolution."""
         return self.width, self.height
 
     @property
     def shape(self):
-        """
-        Returns:
-            Image shape.
-        """
+        """Return the left image's array shape."""
         return self.left_image.shape
 
     @property
     def is_valid(self):
-        """
-        Basic validation of the stereo frame.
-        """
-
+        """Validate that both images are present and identically shaped."""
         if self.left_image is None:
             return False
 

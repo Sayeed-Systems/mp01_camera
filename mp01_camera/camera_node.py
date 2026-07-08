@@ -11,10 +11,12 @@ Responsibilities
 - Initialize CameraManager.
 - Create one ImagePublisher per active rig.
 - Run one background capture thread per rig.
-- Report diagnostics via the logger.
-- Detect and recover from both responsive failures (capture() returns
-  None) and unresponsive hangs (capture() never returns) without
-  crashing the process.
+- Report diagnostics via the logger and a diagnostic_msgs/DiagnosticArray
+  topic.
+- Detect and recover from responsive failures (capture() returns None)
+  in-process, and from unresponsive hangs (capture() never returns) by
+  terminating the process for an external supervisor to restart —
+  see `_on_hang_watchdog_timer` for why.
 
 Does NOT
 ---------
@@ -34,11 +36,14 @@ import yaml
 import rclpy
 import rclpy.executors
 import rclpy.parameter
+from diagnostic_msgs.msg import DiagnosticArray
 from rclpy.node import Node
 
 from mp01_camera.camera_manager import CameraManager
 from mp01_camera.diagnostics import Diagnostics
+from mp01_camera.hang_watchdog import find_newly_hung_rigs
 from mp01_camera.image_publisher import ImagePublisher
+from mp01_camera.ros_diagnostics import build_diagnostic_array
 
 # Domain modules (camera_manager, drivers/*) deliberately stay ROS-free and
 # log through the standard `logging` module. This handler forwards those
@@ -79,7 +84,12 @@ class CameraNode(Node):
 
     # Watchdog: if a rig produces no successful frame for this long, treat
     # it as hung/disconnected and attempt to reopen the underlying device.
-    _RECONNECT_AFTER_S = 3.0
+    # Tightened from an earlier 3.0s default — several seconds of blind
+    # flight is a long way for a moving vehicle to travel on a perception
+    # feed it thinks is still live. Overridable via the
+    # `reconnect_after_s` parameter for deployments that need more
+    # tolerance (e.g. a flaky bench USB hub).
+    _RECONNECT_AFTER_S = 1.0
     _RECONNECT_BACKOFF_INITIAL_S = 1.0
     _RECONNECT_BACKOFF_MAX_S = 15.0
 
@@ -87,28 +97,48 @@ class CameraNode(Node):
     # long, the driver is presumed stuck inside a blocking read (a real
     # V4L2/USB failure mode) rather than merely returning None quickly.
     # In that state the capture thread can't even reach the reconnect
-    # logic above, because it's still blocked inside the call. A separate
-    # timer, running on the executor thread, force-releases the driver
-    # from outside — on most OpenCV/V4L2 backends this causes the blocked
-    # read to error out and return, which the capture loop's exception
-    # guard then routes into the normal reconnect path. This is a
-    # best-effort mitigation (Python cannot forcibly kill a blocked C
-    # call), not an absolute guarantee, but is standard practice for this
-    # failure mode and is far better than an unrecoverable hang.
-    _HANG_CHECK_PERIOD_S = 1.0
-    _HANG_TIMEOUT_S = 5.0
+    # logic above, because it's still blocked inside the call.
+    #
+    # A blocked native call cannot be safely interrupted from Python —
+    # this used to call `camera.release()` from this timer while the
+    # capture thread was still blocked inside `capture()` on the same
+    # underlying `cv2.VideoCapture`, which is a data race at the native
+    # layer (undefined behavior, not just "might not work"). Instead of
+    # touching the driver at all, this timer now terminates the whole
+    # process on a confirmed hang and relies on an external supervisor
+    # (ros2 launch `respawn=True`, or a systemd unit with
+    # `Restart=always`) to bring up a clean one — see hang_watchdog.py.
+    _HANG_CHECK_PERIOD_S = 0.5
+    _HANG_TIMEOUT_S = 2.0
 
     def __init__(self):
         super().__init__("camera_node")
 
+        # Injectable so tests can observe "the node decided to terminate"
+        # without actually killing the test process. Defaults to an
+        # immediate, unconditional process exit — deliberately not
+        # `sys.exit`, which only raises in the calling thread and would
+        # leave `rclpy.spin()` (running on a different thread context)
+        # unaffected.
+        self._terminate = lambda code: os._exit(code)
+
         self._install_logging_bridge()
 
         self.declare_parameter("config_file", "")
+        self.declare_parameter("reconnect_after_s", self._RECONNECT_AFTER_S)
+        self.declare_parameter("hang_timeout_s", self._HANG_TIMEOUT_S)
+        self.declare_parameter("hang_check_period_s", self._HANG_CHECK_PERIOD_S)
+        self._reconnect_after_s = float(self.get_parameter("reconnect_after_s").value)
+        self._hang_timeout_s = float(self.get_parameter("hang_timeout_s").value)
+        hang_check_period_s = float(self.get_parameter("hang_check_period_s").value)
 
         config = self._load_config()
 
         self._camera_manager = CameraManager(config)
         self._diagnostics = Diagnostics()
+        self._diagnostics_pub = self.create_publisher(
+            DiagnosticArray, "/diagnostics", 10
+        )
         self._image_publishers: Dict[str, ImagePublisher] = {}
 
         self._stop_capture = threading.Event()
@@ -143,7 +173,7 @@ class CameraNode(Node):
             self._DIAGNOSTICS_PERIOD_S, self._on_diagnostics_timer
         )
         self._hang_watchdog_timer = self.create_timer(
-            self._HANG_CHECK_PERIOD_S, self._on_hang_watchdog_timer
+            hang_check_period_s, self._on_hang_watchdog_timer
         )
 
     # ------------------------------------------------------------------
@@ -153,10 +183,19 @@ class CameraNode(Node):
     def _install_logging_bridge(self) -> None:
         domain_logger = logging.getLogger(_DOMAIN_LOGGER_ROOT)
         domain_logger.setLevel(logging.DEBUG)
-        domain_logger.addHandler(_RosLoggingBridge(self))
+        self._logging_bridge = _RosLoggingBridge(self)
+        domain_logger.addHandler(self._logging_bridge)
         # Domain loggers should only be seen via the ROS bridge above, not
         # duplicated to the default stderr root handler.
         domain_logger.propagate = False
+
+    def _uninstall_logging_bridge(self) -> None:
+        bridge = getattr(self, "_logging_bridge", None)
+        if bridge is None:
+            return
+        logging.getLogger(_DOMAIN_LOGGER_ROOT).removeHandler(bridge)
+        bridge.close()
+        self._logging_bridge = None
 
     # ------------------------------------------------------------------
     # Configuration
@@ -178,7 +217,6 @@ class CameraNode(Node):
         with a raw traceback instead of the same "no rigs configured"
         state a missing file already produces gracefully.
         """
-
         config_file = self.get_parameter("config_file").value
 
         if not config_file:
@@ -264,6 +302,7 @@ class CameraNode(Node):
                 frame_id_right=rig_config.get(
                     "frame_id_right", f"{name}_right_optical"
                 ),
+                qos_reliability=rig_config.get("qos_reliability", "best_effort"),
             )
 
             self._image_publishers[name] = publisher
@@ -275,7 +314,6 @@ class CameraNode(Node):
 
     def _start_capture_threads(self) -> None:
         """Spawn one daemon capture thread per active rig."""
-
         for camera_name in self._camera_manager.get_enabled_cameras():
             t = threading.Thread(
                 target=self._capture_loop,
@@ -303,7 +341,7 @@ class CameraNode(Node):
         silently kill this thread and leave the rig permanently dark.
 
         Also includes a responsive-failure watchdog: if no frame has
-        been captured successfully for `_RECONNECT_AFTER_S` seconds
+        been captured successfully for `_reconnect_after_s` seconds
         (device unplugged, USB re-enumeration, driver hang that
         returns promptly), the underlying camera is torn down and
         rebuilt via CameraManager.reinitialize(), with capped
@@ -313,7 +351,6 @@ class CameraNode(Node):
         node's hang-watchdog timer, since this thread can't run its
         own recovery logic while stuck inside the call.
         """
-
         camera = self._camera_manager.get_camera(camera_name)
         publisher = self._image_publishers.get(camera_name)
 
@@ -348,7 +385,7 @@ class CameraNode(Node):
                 self._diagnostics.record_drop(camera_name)
 
                 stalled_for = time.monotonic() - last_success
-                if stalled_for >= self._RECONNECT_AFTER_S:
+                if stalled_for >= self._reconnect_after_s:
                     now = time.monotonic()
                     if next_reconnect_attempt is None or now >= next_reconnect_attempt:
                         self.get_logger().warning(
@@ -402,36 +439,43 @@ class CameraNode(Node):
         with self._capture_started_lock:
             in_flight = dict(self._capture_started_at)
 
-        still_stuck = set()
-        for name, started_at in in_flight.items():
-            stuck_for = now - started_at
-            if stuck_for < self._HANG_TIMEOUT_S:
-                continue
+        newly_hung = find_newly_hung_rigs(
+            in_flight, now, self._hang_timeout_s, self._hang_handled
+        )
+        if not newly_hung:
+            return
 
-            still_stuck.add(name)
-            if name in self._hang_handled:
-                continue  # already force-released once; wait for it to clear
+        name = newly_hung[0]
+        stuck_for = now - in_flight[name]
+        self._hang_handled.add(name)
 
-            self._hang_handled.add(name)
-            camera = self._camera_manager.get_camera(name)
-            if camera is None:
-                continue
+        self.get_logger().fatal(
+            f"[{name}] capture() has been blocked for {stuck_for:.1f}s "
+            "(suspected driver hang). This cannot be safely recovered "
+            "in-process — terminating so a supervisor can restart with "
+            "a clean process and device handle."
+        )
 
+        try:
+            self._publish_final_hang_diagnostic(name, stuck_for)
+        except Exception:
             self.get_logger().error(
-                f"[{name}] capture() has been blocked for {stuck_for:.1f}s "
-                "(suspected driver hang) — force-releasing the device to "
-                "unblock the capture thread."
+                "Failed to publish final hang diagnostic before "
+                "terminating.", exc_info=True,
             )
-            try:
-                camera.release()
-            except Exception:
-                self.get_logger().error(
-                    f"[{name}] error during forced release.", exc_info=True
-                )
 
-        # A rig only leaves `in_flight` once its capture() call returns —
-        # at that point it's safe to let a future stall be handled again.
-        self._hang_handled &= still_stuck
+        self._terminate(1)
+
+    def _publish_final_hang_diagnostic(self, name: str, stuck_for: float) -> None:
+        statuses = self._camera_manager.get_status()
+        array = build_diagnostic_array(statuses)
+        for status in array.status:
+            if status.hardware_id == name:
+                from diagnostic_msgs.msg import DiagnosticStatus
+                status.level = DiagnosticStatus.ERROR
+                status.message = f"driver hang: blocked {stuck_for:.1f}s — restarting"
+        array.header.stamp = self.get_clock().now().to_msg()
+        self._diagnostics_pub.publish(array)
 
     # ------------------------------------------------------------------
     # Diagnostics callback
@@ -444,6 +488,15 @@ class CameraNode(Node):
                 f"drops={metrics['total_drops']}"
             )
 
+        try:
+            array = build_diagnostic_array(self._camera_manager.get_status())
+            array.header.stamp = self.get_clock().now().to_msg()
+            self._diagnostics_pub.publish(array)
+        except Exception:
+            self.get_logger().error(
+                "Failed to publish /diagnostics.", exc_info=True,
+            )
+
     # ------------------------------------------------------------------
     # Cleanup
     # ------------------------------------------------------------------
@@ -453,6 +506,7 @@ class CameraNode(Node):
         for t in self._capture_threads:
             t.join(timeout=2.0)
         self._camera_manager.shutdown()
+        self._uninstall_logging_bridge()
         super().destroy_node()
 
 

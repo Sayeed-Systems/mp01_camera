@@ -252,3 +252,83 @@ class TestCalibrationLoaderInjection:
             return_value=_FakeDriver(),
         ):
             assert manager.initialize() is True
+
+
+class TestProductionSafetyWarnings:
+    """
+    Cover configuration that is bench-safe but unsafe to fly with.
+
+    A rig with no calibration wired, or an unstable raw device_index,
+    must say so loudly at build time — this was previously silent,
+    discoverable only by noticing camera_info never showed up.
+
+    Asserts against the module's `logger` object directly (rather than
+    pytest's `caplog`) — `caplog` does not capture records in this
+    environment's pytest/plugin combination (verified independently:
+    even a trivial `logger.error(...)` inside `caplog.at_level(...)`
+    produces an empty `caplog.records` here), so asserting on the
+    logger call is the reliable option in this environment.
+    """
+
+    def test_missing_calibration_file_logs_error(self):
+        manager = _make_manager({"front": _rig_config(calibration_file="")})
+        with patch(
+            "mp01_camera.camera_manager.CameraFactory.create_driver",
+            return_value=_FakeDriver(),
+        ), patch("mp01_camera.camera_manager.logger") as mock_logger:
+            manager.initialize()
+
+        messages = [call.args[0] for call in mock_logger.error.call_args_list]
+        assert any("no calibration_file configured" in msg for msg in messages)
+
+    def test_configured_calibration_file_does_not_trigger_the_warning(self):
+        manager = _make_manager(
+            {"front": _rig_config(calibration_file="some_file.yaml")}
+        )
+        with patch(
+            "mp01_camera.camera_manager.CameraFactory.create_driver",
+            return_value=_FakeDriver(),
+        ), patch("mp01_camera.camera_manager.logger") as mock_logger:
+            manager.initialize()
+
+        messages = [call.args[0] for call in mock_logger.error.call_args_list]
+        assert not any("no calibration_file configured" in msg for msg in messages)
+
+    def test_usb_rig_without_device_name_match_logs_warning(self):
+        manager = _make_manager(
+            {"front": _rig_config(interface="usb", device_index=1)}
+        )
+        with patch(
+            "mp01_camera.camera_manager.CameraFactory.create_driver",
+            return_value=_FakeDriver(),
+        ), patch("mp01_camera.camera_manager.logger") as mock_logger:
+            manager.initialize()
+
+        messages = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert any("no device_name_match configured" in msg for msg in messages)
+
+    def test_usb_rig_with_device_name_match_does_not_warn(self):
+        manager = _make_manager(
+            {"front": _rig_config(interface="usb", device_name_match="3D Global Shutter Camera")}
+        )
+        with patch(
+            "mp01_camera.camera_manager.CameraFactory.create_driver",
+            return_value=_FakeDriver(),
+        ), patch("mp01_camera.camera_manager.logger") as mock_logger:
+            manager.initialize()
+
+        messages = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert not any("no device_name_match configured" in msg for msg in messages)
+
+    def test_non_usb_rig_is_not_warned_about_device_name_match(self):
+        manager = _make_manager(
+            {"front": _rig_config(interface="dataset", calibration_file="c.yaml")}
+        )
+        with patch(
+            "mp01_camera.camera_manager.CameraFactory.create_driver",
+            return_value=_FakeDriver(),
+        ), patch("mp01_camera.camera_manager.logger") as mock_logger:
+            manager.initialize()
+
+        messages = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert not any("device_name_match" in msg for msg in messages)

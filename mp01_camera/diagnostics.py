@@ -112,9 +112,7 @@ class Diagnostics:
         return self.get_fps(camera_name) >= min_fps
 
     def summary(self) -> Dict[str, dict]:
-        """
-        Returns a snapshot of health metrics for all registered cameras.
-        """
+        """Return a snapshot of health metrics for all registered cameras."""
         return {
             name: {
                 "fps": health.measured_fps,

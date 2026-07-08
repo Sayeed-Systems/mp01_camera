@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 _V4L2_NAME_GLOB = "/sys/class/video4linux/video*/name"
 
 
+def _video_index_from_name_path(path: str) -> int:
+    try:
+        return int(path.split("video4linux/video")[1].split("/")[0])
+    except (IndexError, ValueError):
+        return 1_000_000
+
+
 def _resolve_device_index_by_name(name_match: str, fallback_index: int) -> int:
     """
     Find the /dev/videoN whose kernel-reported name contains `name_match`.
@@ -39,7 +46,7 @@ def _resolve_device_index_by_name(name_match: str, fallback_index: int) -> int:
     if not name_match:
         return fallback_index
 
-    for path in sorted(glob.glob(_V4L2_NAME_GLOB)):
+    for path in sorted(glob.glob(_V4L2_NAME_GLOB), key=_video_index_from_name_path):
         try:
             with open(path) as f:
                 device_name = f.read().strip()
@@ -82,15 +89,30 @@ class USBCamera(CameraInterface):
         device_name_match: str = "",
     ):
         """
+        Construct a USB camera driver.
+
         Parameters
         ----------
         device_index : int
             `/dev/videoN` index to use. Treated as a fallback if
             `device_name_match` is set and a matching device is found.
+        width : int
+            Requested capture width in pixels.
+        height : int
+            Requested capture height in pixels.
+        fps : int
+            Requested capture frame rate.
+        open_retry_attempts : int
+            Number of times to attempt opening the device before
+            giving up (absorbs a device transiently held by a
+            just-exited process).
+        open_retry_delay_s : float
+            Delay between open retry attempts, in seconds.
         device_name_match : str
             Optional substring to match against the kernel-reported
             device name (see `_resolve_device_index_by_name`). Empty
             disables name-based resolution entirely (default).
+
         """
         self._device_index = device_index
         self._requested_width = width
@@ -119,6 +141,14 @@ class USBCamera(CameraInterface):
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._requested_width)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._requested_height)
         self._cap.set(cv2.CAP_PROP_FPS, self._requested_fps)
+        # Keep the V4L2 internal buffer as shallow as possible (driver-
+        # dependent — not every V4L2 backend honors this) so a transient
+        # stall anywhere downstream (a slow subscriber, a GC pause, CPU
+        # contention on constrained hardware) can never cause frames to
+        # queue up and then play back as a burst of increasingly stale
+        # ones — the perceived "stutter" that produces. We always want
+        # the newest frame, never a backlog.
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         # Read back what the camera actually negotiated.
         self.actual_width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -149,6 +179,25 @@ class USBCamera(CameraInterface):
                 self._device_index,
                 self._requested_width, self._requested_height,
                 self.actual_width, self.actual_height,
+            )
+
+        # A silent codec fallback (e.g. MJPG rejected, camera drops back to
+        # YUYV) often shows up as a large fps shortfall rather than an
+        # outright failure — the device still opens and streams, just far
+        # slower than commanded. That's a serious, easy-to-miss regression
+        # for a perception feed and deserves a WARNING, not just an INFO
+        # line an operator has to go looking for.
+        fps_shortfall = (
+            self._requested_fps > 0
+            and self.actual_fps < 0.8 * self._requested_fps
+        )
+        if fps_shortfall:
+            logger.warning(
+                "/dev/video%d: requested %d fps but camera negotiated only "
+                "%.1f fps — likely a codec fallback (e.g. MJPG rejected, "
+                "camera dropped to YUYV). Verify the requested resolution "
+                "is actually supported at this fps in MJPG mode.",
+                self._device_index, self._requested_fps, self.actual_fps,
             )
 
         logger.info(
@@ -256,5 +305,5 @@ class USBCamera(CameraInterface):
 
     @property
     def resolution(self) -> Tuple[int, int]:
-        """Actual negotiated resolution (width, height)."""
+        """Return the actual negotiated width and height."""
         return self.actual_width, self.actual_height

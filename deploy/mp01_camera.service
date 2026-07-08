@@ -1,0 +1,44 @@
+# systemd unit template for mp01_camera, for deployments that launch
+# camera_node directly (or via `ros2 launch`) outside of a supervising
+# process manager of their own.
+#
+# camera_node deliberately terminates the whole process on a confirmed
+# capture hang instead of attempting an unsafe in-process recovery
+# (see camera_node.py's hang watchdog docstring for why). That design
+# depends on *something* restarting a clean process afterward —
+# `ros2 launch`'s own `respawn=True` (already set on camera_node in the
+# launch files in this package) covers the common case; this unit is
+# for deployments that run the node directly under systemd instead.
+#
+# Install:
+#   sudo cp mp01_camera.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mp01_camera
+#
+# Adjust User, WorkingDirectory, and the ExecStart command for your
+# workspace layout before installing.
+
+[Unit]
+Description=MP-01 stereo camera acquisition node
+After=network.target
+
+[Service]
+Type=simple
+User=mp01
+WorkingDirectory=/home/mp01/mp01_ws
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && source /home/mp01/mp01_ws/install/setup.bash && exec ros2 launch mp01_camera camera.launch.py'
+
+# The counterpart to camera_node's fail-fast hang handling: always
+# restart, with no back-off ceiling that would leave the camera
+# subsystem down after repeated failures.
+Restart=always
+RestartSec=1
+
+# A hung V4L2/USB read can leave kernel-level device state that only
+# clears up a moment after the process holding it actually exits —
+# mirrors the retry/backoff USBCamera already does internally for the
+# same reason, at the process level.
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

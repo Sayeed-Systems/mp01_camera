@@ -23,16 +23,39 @@ Thread safety
 -------------
 `capture()` runs on this rig's dedicated capture thread and mutates
 `self._status`. `get_status()` may be called from any other thread
-(a future diagnostics service, a health-check endpoint, tests). Every
-read or write of `self._status` holds `self._status_lock`, and
-`get_status()` returns a shallow copy taken under that lock so callers
-get an internally-consistent snapshot without holding the lock
-themselves. `self._frame_counter` / `self._last_capture_mono` are only
-ever touched by `capture()` itself (single-writer), so they don't need
-the lock.
+(the diagnostics timer, the hang watchdog, tests). Every read or write
+of `self._status` holds `self._status_lock`, and `get_status()` returns
+a shallow copy taken under that lock so callers get an internally
+consistent snapshot without holding the lock themselves.
+`self._frame_counter` / `self._last_capture_mono` are only ever touched
+by `capture()` itself (single-writer), so they don't need the lock.
+
+`self._driver` is a different matter: `initialize()`, `capture()`,
+`release()`, and `is_alive()` all eventually call into the same
+underlying OS handle (e.g. a `cv2.VideoCapture`), which is not safe to
+touch from two threads at once — concurrently calling `release()` on
+one thread while `capture()` is blocked inside a read on another is
+undefined behavior at the native layer, not something a Python
+try/except can guarantee catching. `self._driver_lock` serializes every
+call into `self._driver` so that can never happen. For `initialize()`,
+`release()`, and the standalone `is_alive()`, a call that arrives while
+`capture()` is blocked (e.g. a stalled USB read) will itself block
+until that call returns — see `camera_node.py`'s hang watchdog for why
+a blocked driver call is handled by terminating the process rather
+than trying to force it open from here.
+
+`get_status()` is the deliberate exception: it takes `_driver_lock`
+non-blocking. It is the one call into this lock made from threads that
+must never be allowed to stall — the diagnostics timer and the hang
+watchdog's own pre-terminate diagnostic publish — so on contention it
+reports the last-known status rather than blocking. Making it block
+like the others would let a genuine driver hang silently prevent the
+watchdog's `os._exit()` recovery from ever being reached, defeating
+the reason that recovery path exists.
 """
 
 import copy
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -46,6 +69,8 @@ from mp01_camera.calibration.stereo_calibration import StereoCalibration
 from mp01_camera.models.stereo_frame import StereoFrame
 from mp01_camera.models.camera_status import CameraStatus
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(slots=True)
 class StereoCameraConfig:
@@ -53,7 +78,8 @@ class StereoCameraConfig:
     Domain configuration for one stereo camera rig.
 
     Contains only hardware and acquisition concerns.
-    Publishing concerns (frame IDs, topic namespaces) belong in ImagePublisher.
+    Publishing concerns (frame IDs, topic namespaces) belong in
+    ImagePublisher.
     """
 
     name: str
@@ -61,9 +87,7 @@ class StereoCameraConfig:
 
 
 class StereoCamera:
-    """
-    Represents one stereo camera rig.
-    """
+    """Represents one stereo camera rig."""
 
     # Smoothing factor for the exponential moving-average FPS estimate.
     _FPS_ALPHA = 0.1
@@ -77,6 +101,7 @@ class StereoCamera:
         self._config = config
         self._driver = driver
         self._calibration = calibration
+        self._driver_lock = threading.Lock()
 
         self._frame_counter: int = 0
         self._last_capture_mono: float = 0.0
@@ -92,18 +117,22 @@ class StereoCamera:
     # ------------------------------------------------------------------
 
     def initialize(self) -> bool:
-        success = self._driver.initialize()
+        with self._driver_lock:
+            success = self._driver.initialize()
 
         with self._status_lock:
             self._status.connected = success
             self._status.initialized = success
             self._status.streaming = success
             self._status.healthy = success
+            if not success:
+                self._status.last_error = "driver failed to initialize"
 
         return success
 
     def release(self) -> None:
-        self._driver.release()
+        with self._driver_lock:
+            self._driver.release()
 
         with self._status_lock:
             self._status.streaming = False
@@ -127,23 +156,37 @@ class StereoCamera:
     def capture(self) -> Optional[StereoFrame]:
         capture_start = time.monotonic()
 
-        frame = self._driver.capture()
+        with self._driver_lock:
+            frame = self._driver.capture()
 
         if frame is None:
-            with self._status_lock:
-                self._status.dropped_frames += 1
+            self._record_drop("driver returned no frame")
             return None
 
         stereo_pair = self._normalize(frame)
 
         if stereo_pair is None:
-            with self._status_lock:
-                self._status.dropped_frames += 1
+            self._record_drop("frame failed shape/format normalization")
             return None
 
         left_image, right_image = stereo_pair
         now_wall = time.time()
         now_mono = time.monotonic()
+
+        stereo_frame = StereoFrame(
+            camera_name=self._config.name,
+            left_image=left_image,
+            right_image=right_image,
+            frame_id=self._frame_counter + 1,
+            timestamp=now_wall,
+        )
+
+        if not stereo_frame.is_valid:
+            self._record_drop(
+                f"left/right shape mismatch: "
+                f"{left_image.shape} vs {right_image.shape}"
+            )
+            return None
 
         self._update_metrics(capture_start, now_mono)
 
@@ -152,25 +195,44 @@ class StereoCamera:
             self._status.frame_count += 1
             self._status.last_frame_timestamp = now_wall
 
-        return StereoFrame(
-            camera_name=self._config.name,
-            left_image=left_image,
-            right_image=right_image,
-            frame_id=self._frame_counter,
-            timestamp=now_wall,
-        )
+        return stereo_frame
+
+    def _record_drop(self, reason: str) -> None:
+        with self._status_lock:
+            self._status.dropped_frames += 1
+            self._status.last_error = reason
 
     # ------------------------------------------------------------------
     # Status
     # ------------------------------------------------------------------
 
     def is_alive(self) -> bool:
-        return self._driver.is_alive()
+        with self._driver_lock:
+            return self._driver.is_alive()
 
     def get_status(self) -> CameraStatus:
-        alive = self._driver.is_alive()
+        # Unlike is_alive() above, this must never block on
+        # `_driver_lock`. `capture()` holds that lock for the full
+        # duration of its call — including a genuine driver hang, a
+        # wedged native read that never returns (see the module
+        # docstring and hang_watchdog.py). A blocking acquire here would
+        # let get_status() hang forever on a hung rig, which — since
+        # both the diagnostics timer and the hang watchdog's own
+        # pre-terminate diagnostic publish (camera_node.py) call this —
+        # would silently prevent the watchdog's `os._exit()` recovery
+        # from ever being reached. Take the lock only if it's
+        # immediately available; on contention, report the last-known
+        # status instead of blocking.
+        if self._driver_lock.acquire(blocking=False):
+            try:
+                alive = self._driver.is_alive()
+            finally:
+                self._driver_lock.release()
+            with self._status_lock:
+                self._status.connected = alive
+                return copy.copy(self._status)
+
         with self._status_lock:
-            self._status.connected = alive
             return copy.copy(self._status)
 
     def get_camera_name(self) -> str:
@@ -184,7 +246,7 @@ class StereoCamera:
         self,
         frame,
     ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        # Driver already supplies a (left, right) tuple
+        # Driver already supplies a (left, right) tuple.
         if isinstance(frame, tuple):
             if len(frame) == 2:
                 return frame[0], frame[1]
@@ -193,12 +255,12 @@ class StereoCamera:
         if not isinstance(frame, np.ndarray) or frame.ndim < 2:
             return None
 
-        # Side-by-side stereo: split horizontally at the midpoint
+        # Side-by-side stereo: split horizontally at the midpoint.
         if self._config.split_mode == SplitMode.HORIZONTAL:
             mid = frame.shape[1] // 2
             return frame[:, :mid], frame[:, mid:]
 
-        # Top-bottom stereo: split vertically at the midpoint
+        # Top-bottom stereo: split vertically at the midpoint.
         if self._config.split_mode == SplitMode.VERTICAL:
             mid = frame.shape[0] // 2
             return frame[:mid], frame[mid:]

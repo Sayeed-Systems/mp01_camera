@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, mock_open, patch
 import cv2
 import numpy as np
 
-from mp01_camera.drivers.usb_camera import USBCamera
+from mp01_camera.drivers.usb_camera import USBCamera, _resolve_device_index_by_name
 
 
 def _mock_cap(opened=True, width=1280, height=480, fps=60.0):
@@ -36,6 +36,23 @@ class TestInitialize:
         assert driver.actual_width == 1280
         assert driver.actual_height == 480
         assert driver.resolution == (1280, 480)
+
+    def test_buffer_size_is_set_to_one(self):
+        """
+        Verify the capture buffer is set to a shallow size of 1.
+
+        A shallow (size-1) capture buffer keeps a transient downstream
+        stall (a slow subscriber, CPU contention on constrained
+        hardware) from letting frames queue up and then play back as a
+        burst of increasingly stale ones — the perceived stutter that
+        produces. We always want the newest frame, never a backlog.
+        """
+        cap = _mock_cap(width=1280, height=480)
+        with patch("cv2.VideoCapture", return_value=cap):
+            driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
+            assert driver.initialize() is True
+
+        cap.set.assert_any_call(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     def test_device_not_opened_returns_false(self):
         cap = _mock_cap(opened=False)
@@ -73,6 +90,41 @@ class TestInitialize:
             driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
             assert driver.initialize() is False
         assert driver.is_alive() is False
+
+    def test_severe_fps_shortfall_warns(self):
+        """
+        Verify a severe fps shortfall is logged loudly.
+
+        A silent codec fallback (MJPG rejected -> camera drops to YUYV)
+        often shows up only as a large fps shortfall, not an open
+        failure — this must be loud (WARNING), not buried at INFO,
+        since it's a real perception-rate regression a bench test could
+        easily miss.
+
+        Asserts against the module `logger` directly rather than
+        `caplog` — `caplog` does not capture records in this
+        environment's pytest/plugin combination (verified
+        independently), so asserting on the logger call is reliable
+        where `caplog` is not.
+        """
+        cap = _mock_cap(width=1280, height=480, fps=15.0)
+        with patch("cv2.VideoCapture", return_value=cap), \
+             patch("mp01_camera.drivers.usb_camera.logger") as mock_logger:
+            driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
+            assert driver.initialize() is True
+
+        messages = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert any("codec fallback" in msg for msg in messages)
+
+    def test_minor_fps_rounding_does_not_warn(self):
+        cap = _mock_cap(width=1280, height=480, fps=59.9)
+        with patch("cv2.VideoCapture", return_value=cap), \
+             patch("mp01_camera.drivers.usb_camera.logger") as mock_logger:
+            driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
+            assert driver.initialize() is True
+
+        messages = [call.args[0] for call in mock_logger.warning.call_args_list]
+        assert not any("codec fallback" in msg for msg in messages)
 
 
 class TestOpenRetry:
@@ -209,6 +261,8 @@ class TestReleaseAndIsAlive:
 
 class TestDeviceNameResolution:
     """
+    Cover device_name_match resolving to the right physical camera.
+
     `device_index` is a raw USB enumeration order, not a stable
     identity — a hub renumbering or another camera plugged in first can
     silently shift it. `device_name_match` looks up the actual physical
@@ -292,3 +346,15 @@ class TestDeviceNameResolution:
             assert driver.initialize() is True
 
         ctor.assert_called_once_with(0, cv2.CAP_V4L2)
+
+    def test_matching_devices_are_considered_in_numeric_order(self):
+        names = {
+            10: "3D Global Shutter Camera",
+            2: "3D Global Shutter Camera",
+        }
+        glob_patch, open_patch = self._mock_sys_v4l2(names)
+
+        with glob_patch, open_patch:
+            assert _resolve_device_index_by_name(
+                "3D Global Shutter Camera", fallback_index=0
+            ) == 2

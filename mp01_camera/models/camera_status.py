@@ -12,9 +12,7 @@ import time
 
 @dataclass(slots=True)
 class CameraStatus:
-    """
-    Operational status of a camera.
-    """
+    """Operational status of a camera."""
 
     # Camera Identification
     camera_name: str
@@ -43,16 +41,12 @@ class CameraStatus:
 
     @property
     def uptime(self) -> float:
-        """
-        Returns the number of seconds the camera has been running.
-        """
+        """Return the number of seconds the camera has been running."""
         return time.time() - self.startup_time
 
     @property
     def success_rate(self) -> float:
-        """
-        Returns the percentage of successfully captured frames.
-        """
+        """Return the percentage of successfully captured frames."""
         total = self.frame_count + self.dropped_frames
 
         if total == 0:
@@ -62,9 +56,7 @@ class CameraStatus:
 
     @property
     def operational(self) -> bool:
-        """
-        Returns True if the camera is fully operational.
-        """
+        """Return True if the camera is fully operational."""
         return (
             self.connected
             and self.initialized
@@ -73,9 +65,7 @@ class CameraStatus:
         )
 
     def reset_statistics(self) -> None:
-        """
-        Reset runtime statistics while preserving camera state.
-        """
+        """Reset runtime statistics while preserving camera state."""
         self.frame_count = 0
         self.dropped_frames = 0
         self.fps = 0.0

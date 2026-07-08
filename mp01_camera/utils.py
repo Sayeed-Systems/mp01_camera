@@ -1,6 +1,4 @@
-"""
-Utility helpers for the MP-01 camera subsystem.
-"""
+"""Utility helpers for the MP-01 camera subsystem."""
 
 import time
 

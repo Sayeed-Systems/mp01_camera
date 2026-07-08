@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Benchmark: capture() vs. publish() cost per frame, isolated from the
-rest of the ROS graph.
+Benchmark capture() vs. publish() cost per frame.
 
-Reproduces the numbers in ../BENCHMARKS.md. Run this yourself rather
+Isolated from the rest of the ROS graph. Reproduces the numbers in
+../BENCHMARKS.md. Run this yourself rather
 than trusting the numbers on faith — it exercises the real
 USBCamera -> StereoCamera -> ImagePublisher path against your actual
 connected hardware, no mocks.

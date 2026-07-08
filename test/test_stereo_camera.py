@@ -226,3 +226,127 @@ class TestMalformedFrameHandling:
 
         assert frame is None
         assert camera.get_status().dropped_frames == 1
+
+    def test_tuple_with_mismatched_left_right_shape_is_dropped(self):
+        """
+        Verify a mismatched-shape (left, right) tuple is dropped.
+
+        A driver-supplied tuple is returned as-is by `_normalize()`
+        with no shape check of its own — the actual guard is
+        `StereoFrame.is_valid`, which `capture()` must check before
+        returning a frame. A driver bug (or a mispaired dataset
+        directory) that hands back two differently-shaped images must
+        never reach a publisher as a "valid" stereo pair.
+        """
+        camera, driver = _make_camera()
+        left = np.zeros((10, 10, 3), dtype=np.uint8)
+        right = np.zeros((20, 20, 3), dtype=np.uint8)
+        driver.capture.return_value = (left, right)
+
+        frame = camera.capture()
+
+        assert frame is None
+        assert camera.get_status().dropped_frames == 1
+        assert "shape mismatch" in camera.get_status().last_error
+
+
+class TestDriverAccessSerialization:
+    """
+    `capture()` and `release()` must never touch the driver concurrently.
+
+    Calling `release()` on a `cv2.VideoCapture` while another thread is
+    blocked inside its `read()` is undefined behavior at the native
+    layer — this was a real race found in the engineering audit (the
+    hang watchdog used to call `release()` from the ROS executor thread
+    while a capture thread was still blocked inside `capture()`).
+    `_driver_lock` must serialize every call into the driver so a slow
+    `capture()` delays a concurrent `release()` instead of racing it.
+    """
+
+    def test_release_blocks_until_in_flight_capture_completes(self):
+        import threading
+        import time as time_module
+
+        camera, driver = _make_camera()
+        release_started = threading.Event()
+        capture_may_return = threading.Event()
+        order = []
+
+        def slow_capture():
+            order.append("capture-start")
+            release_started.wait(timeout=2.0)
+            # Give a concurrent (buggy) release() a window to run before
+            # this returns, so the test would fail if the lock didn't work.
+            time_module.sleep(0.05)
+            order.append("capture-end")
+            capture_may_return.set()
+            return np.zeros((10, 20, 3), dtype=np.uint8)
+
+        driver.capture.side_effect = slow_capture
+
+        capture_thread = threading.Thread(target=camera.capture)
+        capture_thread.start()
+
+        def do_release():
+            release_started.set()
+            camera.release()
+            order.append("release-end")
+
+        release_thread = threading.Thread(target=do_release)
+        release_thread.start()
+
+        capture_thread.join(timeout=2.0)
+        release_thread.join(timeout=2.0)
+
+        assert order == ["capture-start", "capture-end", "release-end"]
+
+
+class TestGetStatusDoesNotBlockOnHungDriver:
+    """
+    get_status() must never block on a driver call that is genuinely hung.
+
+    `capture()` holds `_driver_lock` for the entire duration of its call
+    into the driver — including a real hang (a wedged native read that
+    never returns). This was a real deadlock found in the engineering
+    audit: get_status() used to take `_driver_lock` unconditionally to
+    call `is_alive()`, so any caller — notably camera_node.py's
+    diagnostics timer and the hang watchdog's own pre-terminate
+    diagnostic publish — would hang forever on a truly stuck rig,
+    silently preventing the watchdog's `os._exit()` recovery from ever
+    being reached. get_status() must report the last-known status
+    instead of blocking whenever `_driver_lock` is held elsewhere.
+    """
+
+    def test_get_status_returns_promptly_during_a_simulated_hang(self):
+        import threading
+        import time as time_module
+
+        camera, driver = _make_camera()
+        driver.initialize.return_value = True
+        driver.is_alive.return_value = True
+        camera.initialize()
+
+        capture_started = threading.Event()
+        release_hang = threading.Event()
+
+        def hung_capture():
+            capture_started.set()
+            release_hang.wait(timeout=2.0)  # simulates a capture() that never returns
+            return np.zeros((10, 20, 3), dtype=np.uint8)
+
+        driver.capture.side_effect = hung_capture
+
+        hung_thread = threading.Thread(target=camera.capture, daemon=True)
+        hung_thread.start()
+        assert capture_started.wait(timeout=2.0), "capture() never started"
+
+        start = time_module.monotonic()
+        status = camera.get_status()
+        elapsed = time_module.monotonic() - start
+
+        assert elapsed < 0.5, f"get_status() blocked for {elapsed:.2f}s on a hung driver"
+        assert status is not None
+        assert status.initialized is True  # last-known status, not a blocked/fresh read
+
+        release_hang.set()
+        hung_thread.join(timeout=2.0)

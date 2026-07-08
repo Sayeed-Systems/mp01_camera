@@ -14,8 +14,12 @@
 
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
+  <depend>diagnostic_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>message_filters</depend>
+  <depend>ament_index_python</depend>
+  <depend>rosbag2_py</depend>
+  <depend>rosidl_runtime_py</depend>
   <depend>python3-opencv</depend>
   <depend>python3-yaml</depend>
   <depend>python3-numpy</depend>

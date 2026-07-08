@@ -31,9 +31,19 @@ import rclpy
 import rclpy.executors
 from cv_bridge import CvBridge, CvBridgeError
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 
-_QOS_DEPTH = 10
+# Must match ImagePublisher's default QoS (best_effort) — a subscriber
+# requesting Reliable against a Best-Effort publisher is an
+# incompatible-QoS mismatch that silently delivers zero messages (no
+# error, just a one-line warning easy to miss in a log).
+_IMAGE_QOS = QoSProfile(
+    history=HistoryPolicy.KEEP_LAST,
+    depth=10,
+    reliability=ReliabilityPolicy.BEST_EFFORT,
+    durability=DurabilityPolicy.VOLATILE,
+)
 _STALE_AFTER_S = 2.0
 
 
@@ -78,11 +88,11 @@ class CameraViewerNode(Node):
 
         left_sub = message_filters.Subscriber(
             self, Image, f"{self._namespace}/left/image_raw",
-            qos_profile=_QOS_DEPTH,
+            qos_profile=_IMAGE_QOS,
         )
         right_sub = message_filters.Subscriber(
             self, Image, f"{self._namespace}/right/image_raw",
-            qos_profile=_QOS_DEPTH,
+            qos_profile=_IMAGE_QOS,
         )
         self._sync = message_filters.ApproximateTimeSynchronizer(
             [left_sub, right_sub], queue_size=10, slop=sync_slop_s,

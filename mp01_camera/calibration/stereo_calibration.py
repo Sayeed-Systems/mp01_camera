@@ -11,9 +11,7 @@ import numpy as np
 
 @dataclass(slots=True, frozen=True)
 class StereoCalibration:
-    """
-    Immutable stereo calibration model for MP-01.
-    """
+    """Immutable stereo calibration model for MP-01."""
 
     camera_name: str
 

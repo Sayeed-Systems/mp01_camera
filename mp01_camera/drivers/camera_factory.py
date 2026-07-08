@@ -42,6 +42,7 @@ def _build_csi(driver_config: dict) -> CameraInterface:
         width=driver_config.get("width", 1280),
         height=driver_config.get("height", 480),
         fps=driver_config.get("fps", 30),
+        flip_method=driver_config.get("flip_method", 0),
     )
 
 
@@ -57,13 +58,15 @@ def _build_rosbag(driver_config: dict) -> CameraInterface:
         bag_path=driver_config["bag_path"],
         topic_left=driver_config.get("topic_left", "/camera/left/image_raw"),
         topic_right=driver_config.get("topic_right", "/camera/right/image_raw"),
+        loop=driver_config.get("loop", True),
     )
 
 
 class CameraFactory:
     """
-    Factory for constructing camera driver instances from a registration
-    table keyed by interface name.
+    Factory for constructing camera driver instances.
+
+    Uses a registration table keyed by interface name.
     """
 
     _registry: Dict[str, _Builder] = {}
@@ -81,6 +84,7 @@ class CameraFactory:
         builder : Callable[[dict], CameraInterface]
             Takes the rig's `driver_config` dict and returns a
             constructed (but not yet initialized) driver instance.
+
         """
         cls._registry[interface.lower()] = builder
 
@@ -118,6 +122,7 @@ class CameraFactory:
             If the interface type is not registered.
         KeyError
             If a required key is missing from driver_config.
+
         """
         key = interface.lower()
         builder = CameraFactory._registry.get(key)

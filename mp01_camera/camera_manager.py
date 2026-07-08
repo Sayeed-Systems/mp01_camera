@@ -46,9 +46,7 @@ logger = logging.getLogger(__name__)
 
 
 class CameraManager:
-    """
-    Manages all stereo camera rigs configured for MP-01.
-    """
+    """Manages all stereo camera rigs configured for MP-01."""
 
     def __init__(
         self,
@@ -56,6 +54,8 @@ class CameraManager:
         calibration_loader: Optional[CalibrationLoader] = None,
     ):
         """
+        Construct a camera manager.
+
         Parameters
         ----------
         config : dict
@@ -64,6 +64,7 @@ class CameraManager:
             Injected loader, primarily so tests can substitute a fake
             without patching this module's import. A default instance
             is constructed if omitted.
+
         """
         self._config = config
         self._cameras: Dict[str, StereoCamera] = {}
@@ -85,8 +86,8 @@ class CameraManager:
         -------
         bool
             True if at least one rig initialized successfully.
-        """
 
+        """
         stereo_rigs = self._config.get("stereo_rigs", {})
         success_count = 0
 
@@ -120,8 +121,8 @@ class CameraManager:
         -------
         bool
             True if the rig was rebuilt and initialized successfully.
-        """
 
+        """
         stereo_rigs = self._config.get("stereo_rigs", {})
         rig_config = stereo_rigs.get(name)
         if rig_config is None:
@@ -146,7 +147,8 @@ class CameraManager:
         return True
 
     def _build_rig(self, name: str, rig_config: dict) -> Optional[StereoCamera]:
-        """Construct, calibrate, and initialize one rig. Returns None on failure."""
+        """Construct, calibrate, and initialize one rig; return None on failure."""
+        self._warn_if_unsafe_for_production(name, rig_config)
 
         try:
             driver = CameraFactory.create_driver(
@@ -195,9 +197,38 @@ class CameraManager:
             )
             return None
 
+    @staticmethod
+    def _warn_if_unsafe_for_production(name: str, rig_config: dict) -> None:
+        """
+        Loudly flag configuration that is bench-safe but unsafe to fly with.
+
+        These gaps should show up in every startup log instead of only
+        being discovered during an incident.
+        """
+        if not rig_config.get("calibration_file", ""):
+            logger.error(
+                "Rig '%s' has no calibration_file configured — no "
+                "camera_info will be published. Raw pixels with no "
+                "intrinsics/baseline/rectification cannot be turned into "
+                "geometry: stereo depth, rectification, and VIO cannot "
+                "function on this rig until it is calibrated.",
+                name,
+            )
+
+        interface = rig_config.get("interface", "usb")
+        if interface == "usb" and not rig_config.get("device_name_match", ""):
+            logger.warning(
+                "Rig '%s' (interface=usb) has no device_name_match "
+                "configured — it will rely on the raw device_index=%s, "
+                "which is not guaranteed stable across a reboot, a USB "
+                "hub renumeration, or another camera being plugged in "
+                "first. Set device_name_match to the camera's kernel-"
+                "reported name before relying on this rig in flight.",
+                name, rig_config.get("device_index", "?"),
+            )
+
     def shutdown(self) -> None:
         """Release all camera resources."""
-
         with self._lock:
             cameras = list(self._cameras.values())
             self._cameras.clear()
@@ -217,9 +248,10 @@ class CameraManager:
 
         Returns
         -------
-        dict mapping rig name → StereoFrame
-        """
+        dict
+            Mapping of rig name to StereoFrame.
 
+        """
         with self._lock:
             cameras = dict(self._cameras)
 

@@ -10,6 +10,8 @@ Responsibilities
 - Publish left/right camera_info topics when calibration is available.
 - Convert numpy arrays to sensor_msgs/Image.
 - Encode StereoCalibration into sensor_msgs/CameraInfo.
+- Stamp every message with the time the frame was actually captured,
+  not the time it happened to be published.
 
 Does NOT
 ---------
@@ -22,11 +24,23 @@ import array
 from typing import Optional
 
 import numpy as np
+from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.node import Node
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
 from sensor_msgs.msg import CameraInfo, Image
 
 from mp01_camera.calibration.stereo_calibration import StereoCalibration
 from mp01_camera.models.stereo_frame import StereoFrame
+
+_RELIABILITY_POLICIES = {
+    "best_effort": ReliabilityPolicy.BEST_EFFORT,
+    "reliable": ReliabilityPolicy.RELIABLE,
+}
 
 
 class ImagePublisher:
@@ -36,7 +50,7 @@ class ImagePublisher:
     Constructor parameters
     ----------------------
     node : Node
-        The owning ROS2 node (used to create publishers and read the clock).
+        The owning ROS2 node (used to create publishers).
     camera_name : str
         Logical name of this stereo rig (used for logging).
     topic_namespace : str
@@ -50,9 +64,17 @@ class ImagePublisher:
         TF frame ID for the left optical frame.
     frame_id_right : str
         TF frame ID for the right optical frame.
+    qos_reliability : str
+        "best_effort" (default) or "reliable". Real-time sensor image
+        streams default to best-effort so a slow or absent subscriber
+        can never backpressure the capture thread — this mirrors the
+        convention used by image_transport / SensorDataQoS throughout
+        the ROS2 ecosystem. Set to "reliable" only for links where
+        every frame must arrive (e.g. a bench recorder) and where the
+        subscriber is known to keep up.
+    depth : int
+        QoS history depth (default 10).
     """
-
-    _QOS_DEPTH = 10
 
     def __init__(
         self,
@@ -61,6 +83,8 @@ class ImagePublisher:
         topic_namespace: str,
         frame_id_left: str,
         frame_id_right: str,
+        qos_reliability: str = "best_effort",
+        depth: int = 10,
     ):
         self._node = node
         self._camera_name = camera_name
@@ -69,17 +93,28 @@ class ImagePublisher:
 
         ns = topic_namespace.rstrip("/")
 
-        self._pub_left = node.create_publisher(
-            Image, f"{ns}/left/image_raw", self._QOS_DEPTH
+        reliability = _RELIABILITY_POLICIES.get(qos_reliability.lower())
+        if reliability is None:
+            node.get_logger().warning(
+                f"[{camera_name}] unknown qos_reliability "
+                f"'{qos_reliability}' — defaulting to best_effort."
+            )
+            reliability = ReliabilityPolicy.BEST_EFFORT
+
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=depth,
+            reliability=reliability,
+            durability=DurabilityPolicy.VOLATILE,
         )
-        self._pub_right = node.create_publisher(
-            Image, f"{ns}/right/image_raw", self._QOS_DEPTH
-        )
+
+        self._pub_left = node.create_publisher(Image, f"{ns}/left/image_raw", qos)
+        self._pub_right = node.create_publisher(Image, f"{ns}/right/image_raw", qos)
         self._pub_info_left = node.create_publisher(
-            CameraInfo, f"{ns}/left/camera_info", self._QOS_DEPTH
+            CameraInfo, f"{ns}/left/camera_info", qos
         )
         self._pub_info_right = node.create_publisher(
-            CameraInfo, f"{ns}/right/camera_info", self._QOS_DEPTH
+            CameraInfo, f"{ns}/right/camera_info", qos
         )
 
     def publish(
@@ -93,12 +128,20 @@ class ImagePublisher:
         Parameters
         ----------
         frame : StereoFrame
-            Stereo frame to publish.
+            Stereo frame to publish. `frame.timestamp` (the wall-clock
+            time captured immediately after the driver returned the
+            frame — see `StereoCamera.capture()`) is used as the
+            message header stamp. Using the node clock at publish time
+            instead would bias every downstream consumer's notion of
+            "when this frame was taken" by however long capture,
+            normalization, and queuing took, which corrupts time
+            alignment for anything fusing this with other sensors
+            (VIO, EKF).
         calibration : StereoCalibration | None
             Calibration data for CameraInfo. Omitted if None.
-        """
 
-        stamp = self._node.get_clock().now().to_msg()
+        """
+        stamp = self._stamp_from_epoch(frame.timestamp)
 
         self._pub_left.publish(
             self._to_image_msg(frame.left_image, self._frame_id_left, stamp)
@@ -119,6 +162,19 @@ class ImagePublisher:
     # Message conversion
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _stamp_from_epoch(epoch_seconds: float) -> TimeMsg:
+        """Convert a `time.time()`-style float into a builtin_interfaces/Time."""
+        sec = int(epoch_seconds)
+        nanosec = int(round((epoch_seconds - sec) * 1_000_000_000))
+        if nanosec >= 1_000_000_000:
+            sec += 1
+            nanosec -= 1_000_000_000
+        msg = TimeMsg()
+        msg.sec = sec
+        msg.nanosec = nanosec
+        return msg
+
     def _to_image_msg(
         self,
         image: np.ndarray,
@@ -131,15 +187,20 @@ class ImagePublisher:
         msg.height = image.shape[0]
         msg.width = image.shape[1]
 
-        if image.ndim == 2:
+        if image.ndim == 2 or (image.ndim == 3 and image.shape[2] == 1):
             msg.encoding = "mono8"
             msg.step = image.shape[1]
-        elif image.shape[2] == 4:
+        elif image.ndim == 3 and image.shape[2] == 3:
+            msg.encoding = "bgr8"
+            msg.step = image.shape[1] * 3
+        elif image.ndim == 3 and image.shape[2] == 4:
             msg.encoding = "bgra8"
             msg.step = image.shape[1] * 4
         else:
-            msg.encoding = "bgr8"
-            msg.step = image.shape[1] * 3
+            raise ValueError(
+                f"Cannot encode image with shape {image.shape} — expected "
+                "2D mono, or 3D with 1, 3, or 4 channels."
+            )
 
         msg.is_bigendian = False
         # rclpy's generated setter for `uint8[]` fields validates every

@@ -10,17 +10,18 @@ import numpy as np
 
 
 class CameraInterface(ABC):
-    """
-    Base interface for all camera drivers.
-    """
+    """Base interface for all camera drivers."""
 
     @abstractmethod
     def initialize(self) -> bool:
         """
         Initialize the camera.
 
-        Returns:
+        Returns
+        -------
+        bool
             True if initialization succeeds.
+
         """
         pass
 
@@ -29,22 +30,20 @@ class CameraInterface(ABC):
         """
         Capture a frame.
 
-        Returns:
-            NumPy image or None if capture fails.
+        Returns
+        -------
+        numpy.ndarray or None
+            The captured image, or None if capture fails.
+
         """
         pass
 
     @abstractmethod
     def release(self) -> None:
-        """
-        Release camera resources.
-        """
+        """Release camera resources."""
         pass
 
     @abstractmethod
     def is_alive(self) -> bool:
-        """
-        Returns:
-            True if the camera is operational.
-        """
+        """Return True if the camera is operational."""
         pass

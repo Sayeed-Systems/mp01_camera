@@ -8,7 +8,19 @@ camera_node:
         device_name_match: "3D Global Shutter Camera"
         width: 1280
         height: 480
-        fps: 60
+        # 30 fps, not the sensor's max (this camera supports up to
+        # 120fps in MJPG). This is a deliberately conservative default
+        # for flight: 30fps is a standard, well-supported rate for
+        # stereo VIO/obstacle-avoidance stacks, and it roughly halves
+        # the USB/CPU/decode budget versus 60fps — headroom that
+        # matters once this shares a flight computer with control,
+        # state estimation, and planning, especially on hardware more
+        # constrained than a bench/dev machine. This was NOT verified
+        # against the actual flight compute target (only against a
+        # dev machine) — benchmark on your real hardware with
+        # scripts/benchmark_capture_publish.py and raise it only if
+        # you've confirmed the headroom to do so.
+        fps: 30
         split_mode: "horizontal"
         frame_id_left: "front_left_camera"
         frame_id_right: "front_right_camera"

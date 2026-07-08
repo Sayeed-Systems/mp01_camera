@@ -1,6 +1,4 @@
-"""
-Camera type definitions for MP-01.
-"""
+"""Camera type definitions for MP-01."""
 
 from enum import Enum
 
