@@ -35,6 +35,13 @@ class CameraStatus:
     healthy: bool = True
     last_error: str = ""
 
+    # True unless the driver could not confirm this is the physically
+    # intended device (e.g. a USB device_name_match configured but no
+    # longer found, falling back to a plain device_index that may now
+    # point at a different camera). Drivers with no such concept (CSI,
+    # dataset, rosbag) leave this at the default True.
+    identity_confirmed: bool = True
+
     # Timing
     startup_time: float = field(default_factory=time.time)
     last_frame_timestamp: float = 0.0

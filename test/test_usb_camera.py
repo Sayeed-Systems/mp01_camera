@@ -37,22 +37,26 @@ class TestInitialize:
         assert driver.actual_height == 480
         assert driver.resolution == (1280, 480)
 
-    def test_buffer_size_is_set_to_one(self):
+    def test_buffer_size_is_set_to_two(self):
         """
-        Verify the capture buffer is set to a shallow size of 1.
+        Verify the capture buffer is set to the shallow-but-not-1 size of 2.
 
-        A shallow (size-1) capture buffer keeps a transient downstream
-        stall (a slow subscriber, CPU contention on constrained
-        hardware) from letting frames queue up and then play back as a
-        burst of increasingly stale ones — the perceived stutter that
-        produces. We always want the newest frame, never a backlog.
+        BUFFERSIZE=1 was the original choice (maximally shallow, to
+        avoid a transient downstream stall ever playing back as a burst
+        of stale frames) but measured live against real hardware it
+        exactly halved achievable throughput — negotiated 60fps only
+        ever sustained ~30fps, because capture and V4L2 buffer readout
+        can't overlap with just one buffer. BUFFERSIZE=2 restores full
+        throughput at the cost of at most one extra frame of possible
+        staleness under a downstream stall — see usb_camera.py and
+        BENCHMARKS.md for the measured before/after.
         """
         cap = _mock_cap(width=1280, height=480)
         with patch("cv2.VideoCapture", return_value=cap):
             driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
             assert driver.initialize() is True
 
-        cap.set.assert_any_call(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set.assert_any_call(cv2.CAP_PROP_BUFFERSIZE, 2)
 
     def test_device_not_opened_returns_false(self):
         cap = _mock_cap(opened=False)
@@ -357,4 +361,80 @@ class TestDeviceNameResolution:
         with glob_patch, open_patch:
             assert _resolve_device_index_by_name(
                 "3D Global Shutter Camera", fallback_index=0
-            ) == 2
+            ) == (2, True)
+
+    def test_empty_match_reports_identity_confirmed(self):
+        with patch("glob.glob"):
+            index, matched = _resolve_device_index_by_name(
+                "", fallback_index=0
+            )
+        assert index == 0
+        assert matched is True
+
+    def test_successful_match_reports_identity_confirmed(self):
+        names = {0: "3D Global Shutter Camera"}
+        glob_patch, open_patch = self._mock_sys_v4l2(names)
+
+        with glob_patch, open_patch:
+            index, matched = _resolve_device_index_by_name(
+                "3D Global Shutter Camera", fallback_index=0
+            )
+        assert index == 0
+        assert matched is True
+
+    def test_no_match_reports_identity_unconfirmed(self):
+        names = {0: "Some Other Camera"}
+        glob_patch, open_patch = self._mock_sys_v4l2(names)
+
+        with glob_patch, open_patch:
+            index, matched = _resolve_device_index_by_name(
+                "Nonexistent Camera Name", fallback_index=0
+            )
+        assert index == 0
+        assert matched is False
+
+
+class TestDeviceNameMatchConfirmedFlag:
+    """
+    Cover device_name_match_confirmed tracking across open attempts.
+
+    `USBCamera.device_name_match_confirmed` must reflect the most recent
+    open, so a reconnect after a hardware disconnect that silently falls
+    back to a different physical camera is distinguishable from a normal
+    reconnect to the same, name-confirmed device (see Defect 1 in
+    VALIDATION_LOG.md — a live reconnect used to report "reconnected
+    successfully" identically in both cases).
+    """
+
+    def test_defaults_true_when_no_name_match_configured(self):
+        cap = _mock_cap()
+        with patch("cv2.VideoCapture", return_value=cap):
+            driver = USBCamera(device_index=0, width=1280, height=480, fps=60)
+            assert driver.initialize() is True
+        assert driver.device_name_match_confirmed is True
+
+    def test_true_when_name_match_succeeds(self):
+        names = {0: "3D Global Shutter Camera"}
+        glob_patch, open_patch = TestDeviceNameResolution._mock_sys_v4l2(names)
+        cap = _mock_cap()
+
+        with glob_patch, open_patch, patch("cv2.VideoCapture", return_value=cap):
+            driver = USBCamera(
+                device_index=0, width=1280, height=480, fps=60,
+                device_name_match="3D Global Shutter Camera",
+            )
+            assert driver.initialize() is True
+        assert driver.device_name_match_confirmed is True
+
+    def test_false_when_name_match_configured_but_not_found(self):
+        names = {0: "Some Other Camera"}
+        glob_patch, open_patch = TestDeviceNameResolution._mock_sys_v4l2(names)
+        cap = _mock_cap()
+
+        with glob_patch, open_patch, patch("cv2.VideoCapture", return_value=cap):
+            driver = USBCamera(
+                device_index=0, width=1280, height=480, fps=60,
+                device_name_match="Nonexistent Camera",
+            )
+            assert driver.initialize() is True  # still opens — this is a fallback, not a failure
+        assert driver.device_name_match_confirmed is False

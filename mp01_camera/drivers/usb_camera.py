@@ -26,7 +26,9 @@ def _video_index_from_name_path(path: str) -> int:
         return 1_000_000
 
 
-def _resolve_device_index_by_name(name_match: str, fallback_index: int) -> int:
+def _resolve_device_index_by_name(
+    name_match: str, fallback_index: int,
+) -> Tuple[int, bool]:
     """
     Find the /dev/videoN whose kernel-reported name contains `name_match`.
 
@@ -39,12 +41,20 @@ def _resolve_device_index_by_name(name_match: str, fallback_index: int) -> int:
     minimal container), and lets us find the *right* camera by its
     descriptive name instead of trusting index stability.
 
-    Returns `fallback_index` unchanged if `name_match` is empty, or if
-    no device's name matches it — this makes the feature purely
-    additive: existing configs using only `device_index` are unaffected.
+    Returns `(fallback_index, True)` unchanged if `name_match` is empty
+    — the operator never asked for name-based identity confirmation, so
+    a plain index is exactly what was requested, not a degraded
+    fallback. Returns `(fallback_index, False)` if `name_match` is set
+    but no device's name matches it, so a caller that cares about
+    device identity (e.g. after a hardware disconnect mid-run) can tell
+    "the requested camera genuinely could not be found, this may be a
+    different physical device" apart from "no name check was ever
+    requested" — both used to collapse into the same plain int, which
+    is exactly what let a reconnect silently latch onto the wrong
+    physical camera with no distinguishing signal.
     """
     if not name_match:
-        return fallback_index
+        return fallback_index, True
 
     for path in sorted(glob.glob(_V4L2_NAME_GLOB), key=_video_index_from_name_path):
         try:
@@ -66,14 +76,16 @@ def _resolve_device_index_by_name(name_match: str, fallback_index: int) -> int:
                     "index.",
                     name_match, index, fallback_index,
                 )
-            return index
+            return index, True
 
     logger.warning(
         "device_name_match='%s' configured but no /dev/video* device "
-        "matched it — falling back to configured device_index=%d.",
+        "matched it — falling back to configured device_index=%d. The "
+        "resulting rig may be a DIFFERENT physical camera than intended "
+        "(surfaced as identity_confirmed=False in /diagnostics).",
         name_match, fallback_index,
     )
-    return fallback_index
+    return fallback_index, False
 
 
 class USBCamera(CameraInterface):
@@ -129,6 +141,14 @@ class USBCamera(CameraInterface):
         self.actual_height: int = 0
         self.actual_fps: float = 0.0
 
+        # True unless `device_name_match` was configured but no device's
+        # kernel-reported name matched it on the most recent open — see
+        # `_resolve_device_index_by_name`. StereoCamera surfaces this on
+        # CameraStatus.identity_confirmed so a reconnect that falls back
+        # to a *different* physical camera is distinguishable from one
+        # that reopened the originally intended device.
+        self.device_name_match_confirmed: bool = True
+
     def initialize(self) -> bool:
         if not self._open_with_retry():
             return False
@@ -141,14 +161,20 @@ class USBCamera(CameraInterface):
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self._requested_width)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self._requested_height)
         self._cap.set(cv2.CAP_PROP_FPS, self._requested_fps)
-        # Keep the V4L2 internal buffer as shallow as possible (driver-
-        # dependent — not every V4L2 backend honors this) so a transient
-        # stall anywhere downstream (a slow subscriber, a GC pause, CPU
-        # contention on constrained hardware) can never cause frames to
-        # queue up and then play back as a burst of increasingly stale
-        # ones — the perceived "stutter" that produces. We always want
-        # the newest frame, never a backlog.
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # A buffer of 1 was tried first (maximally shallow, to avoid a
+        # transient downstream stall ever playing back as a burst of
+        # increasingly stale frames) but measured live against this
+        # camera it exactly HALVES achievable throughput: with
+        # BUFFERSIZE=1, capture and V4L2 buffer readout can't overlap,
+        # so every read() serializes a full capture-then-drain cycle —
+        # negotiated 60fps only ever sustained ~30fps
+        # (scripts/benchmark_capture_publish.py, bufsize=1 vs bufsize=2
+        # comparison). BUFFERSIZE=2 lets the driver capture the next
+        # frame while the previous one is being read out, restoring the
+        # full negotiated rate, at the cost of at most one extra frame
+        # (~1/fps seconds) of possible staleness under a downstream
+        # stall — negligible next to doubling sustained throughput.
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
 
         # Read back what the camera actually negotiated.
         self.actual_width = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -229,7 +255,7 @@ class USBCamera(CameraInterface):
         (not "briefly busy") and is not retried.
         """
         for attempt in range(1, self._open_retry_attempts + 1):
-            device_index = _resolve_device_index_by_name(
+            device_index, matched = _resolve_device_index_by_name(
                 self._device_name_match, self._device_index
             )
 
@@ -245,6 +271,7 @@ class USBCamera(CameraInterface):
 
             if self._cap.isOpened():
                 self._device_index = device_index
+                self.device_name_match_confirmed = matched
                 return True
 
             self._cap.release()

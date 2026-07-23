@@ -44,6 +44,39 @@ class TestInitializeAndRelease:
         assert status.connected is False
         assert status.healthy is False
 
+    def test_initialize_defaults_identity_confirmed_true_for_drivers_without_the_concept(self):
+        """
+        Verify drivers without device_name_match default to confirmed.
+
+        A driver with no device_name_match concept (CSI, dataset, rosbag,
+        or this test's plain MagicMock) must not be treated as having an
+        unconfirmed identity — StereoCamera reads the attribute via
+        getattr with a True default specifically so those drivers are
+        unaffected by USBCamera's identity-tracking addition.
+        """
+        camera, driver = _make_camera()
+        driver.initialize.return_value = True
+        del driver.device_name_match_confirmed  # MagicMock auto-creates attrs; remove it
+
+        assert camera.initialize() is True
+        assert camera.get_status().identity_confirmed is True
+
+    def test_initialize_propagates_unconfirmed_identity_from_driver(self):
+        camera, driver = _make_camera()
+        driver.initialize.return_value = True
+        driver.device_name_match_confirmed = False
+
+        assert camera.initialize() is True
+        assert camera.get_status().identity_confirmed is False
+
+    def test_initialize_propagates_confirmed_identity_from_driver(self):
+        camera, driver = _make_camera()
+        driver.initialize.return_value = True
+        driver.device_name_match_confirmed = True
+
+        assert camera.initialize() is True
+        assert camera.get_status().identity_confirmed is True
+
     def test_release_delegates_and_clears_status(self):
         camera, driver = _make_camera()
         driver.initialize.return_value = True

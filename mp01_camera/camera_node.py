@@ -27,6 +27,7 @@ Does NOT
 
 import logging
 import os
+import signal
 import threading
 import time
 from pathlib import Path
@@ -133,6 +134,8 @@ class CameraNode(Node):
         hang_check_period_s = float(self.get_parameter("hang_check_period_s").value)
 
         config = self._load_config()
+        self._resolve_calibration_paths(config)
+        self._warn_if_udp_buffers_too_small(config)
 
         self._camera_manager = CameraManager(config)
         self._diagnostics = Diagnostics()
@@ -279,6 +282,103 @@ class CameraNode(Node):
         except Exception:
             return ""
 
+    def _resolve_calibration_paths(self, config: dict) -> None:
+        """
+        Expand each rig's relative `calibration_file` to an absolute path.
+
+        CameraManager (deliberately ROS-free — see its own module
+        docstring) hands `calibration_file` straight to CalibrationLoader
+        with no path resolution of its own, so a relative value would
+        depend on this process's current working directory, which is
+        unspecified for a `ros2 launch`/`ros2 run` process. Resolving it
+        here, once, against this package's installed `config/` directory
+        — the same `get_package_share_directory` mechanism
+        `_default_config_path` already uses for `config_file` itself —
+        lets `camera.yaml` reference a calibration file that ships with
+        the package (e.g. `"front_stereo_calibration.yaml"`) without
+        hardcoding an install-location-specific absolute path in the
+        committed YAML. An already-absolute value is left untouched, so
+        an operator can still point at a calibration file anywhere else
+        on disk.
+        """
+        stereo_rigs = config.get("stereo_rigs", {})
+        if not isinstance(stereo_rigs, dict):
+            return
+
+        share_config_dir = None
+        for rig_config in stereo_rigs.values():
+            if not isinstance(rig_config, dict):
+                continue
+            calibration_file = rig_config.get("calibration_file", "")
+            if not calibration_file or os.path.isabs(calibration_file):
+                continue
+            if share_config_dir is None:
+                try:
+                    from ament_index_python.packages import get_package_share_directory
+                    share_config_dir = os.path.join(
+                        get_package_share_directory("mp01_camera"), "config",
+                    )
+                except Exception:
+                    share_config_dir = ""
+            if share_config_dir:
+                rig_config["calibration_file"] = os.path.join(
+                    share_config_dir, calibration_file
+                )
+
+    def _warn_if_udp_buffers_too_small(self, config: dict) -> None:
+        """
+        Warn loudly if the OS default UDP socket buffer can't hold one frame.
+
+        A single 640x480 bgr8 frame is ~900KB; the stock Linux default
+        UDP socket buffer (net.core.rmem_default / wmem_default) is
+        ~208KB. Any subscriber whose socket only gets that default —
+        including a plain `ros2 topic hz`, with no DDS transport
+        profile of its own — silently loses data once it overflows.
+        Confirmed live: `ros2 topic echo` reporting "A message was
+        lost!!!" repeatedly, and `ros2 topic hz` showing a rate far
+        below (and far less stable than) this node's own capture rate,
+        while this node's own diagnostics stayed at 60fps/0 drops the
+        whole time — because they never depend on delivery, only on
+        local capture succeeding. See
+        deploy/99-mp01-camera-udp-buffers.conf for the fix and the full
+        diagnosis; config/fastdds_large_image_profile.xml is this
+        node's own per-participant mitigation, but it only helps
+        subscribers that load the same profile — it can't reach a
+        plain, unconfigured one, which is exactly what this check is
+        for: catching that gap at startup instead of leaving an
+        operator to discover it via a mysteriously low `topic hz`.
+        """
+        try:
+            with open("/proc/sys/net/core/rmem_default") as f:
+                rmem_default = int(f.read().strip())
+        except (OSError, ValueError):
+            return  # not Linux, or /proc unavailable — nothing to check
+
+        stereo_rigs = config.get("stereo_rigs", {})
+        max_frame_bytes = 0
+        for rig_config in stereo_rigs.values():
+            if not rig_config.get("enabled", False):
+                continue
+            width = int(rig_config.get("width", 0))
+            height = int(rig_config.get("height", 0))
+            max_frame_bytes = max(max_frame_bytes, width * height * 3)
+
+        if max_frame_bytes == 0 or rmem_default >= max_frame_bytes:
+            return
+
+        self.get_logger().warning(
+            "OS default UDP socket buffer (net.core.rmem_default="
+            f"{rmem_default} bytes) is smaller than one published frame "
+            f"(~{max_frame_bytes} bytes for this configuration). Any "
+            "subscriber that doesn't load a larger DDS transport "
+            "profile of its own — including a plain `ros2 topic hz` — "
+            "will silently lose data and never see the full published "
+            "rate. Fix: `sudo sysctl -w net.core.rmem_default=4194304 "
+            "net.core.wmem_default=4194304`, or install "
+            "deploy/99-mp01-camera-udp-buffers.conf to make it "
+            "permanent."
+        )
+
     # ------------------------------------------------------------------
     # Publishers
     # ------------------------------------------------------------------
@@ -397,9 +497,31 @@ class CameraNode(Node):
                             last_success = time.monotonic()
                             next_reconnect_attempt = None
                             backoff = self._RECONNECT_BACKOFF_INITIAL_S
-                            self.get_logger().info(
-                                f"[{camera_name}] reconnected successfully."
-                            )
+                            status = camera.get_status() if camera is not None else None
+                            if status is not None and not status.identity_confirmed:
+                                # Reopening "successfully" against the wrong
+                                # physical camera (device_name_match found no
+                                # match, fell back to a plain device_index)
+                                # must never read as an all-clear — see
+                                # usb_camera.py's _resolve_device_index_by_name
+                                # and ros_diagnostics.py's identity_confirmed
+                                # handling for the rest of this signal's path.
+                                self.get_logger().warning(
+                                    f"[{camera_name}] reconnected, but could not "
+                                    "confirm this is the originally configured "
+                                    "camera — device_name_match found no "
+                                    "matching hardware and a fallback "
+                                    "device_index was used instead, which may "
+                                    "be a DIFFERENT physical camera than "
+                                    "before. Verify hardware identity before "
+                                    "trusting this rig's output; see "
+                                    "/diagnostics 'identity_confirmed' for "
+                                    "this rig."
+                                )
+                            else:
+                                self.get_logger().info(
+                                    f"[{camera_name}] reconnected successfully."
+                                )
                         else:
                             next_reconnect_attempt = now + backoff
                             self.get_logger().error(
@@ -518,6 +640,16 @@ def main(args=None) -> None:
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        # A second Ctrl-C landing here — e.g. while destroy_node() is
+        # blocked inside a capture thread's t.join(timeout=2.0) — used
+        # to raise a second, uncaught KeyboardInterrupt straight through
+        # destroy_node() and out of this finally block, aborting the
+        # process (observed as a SIGABRT) before camera.release() or
+        # rclpy.shutdown() ever ran. That's exactly what leaves
+        # /dev/video0 held open by a process that no longer responds to
+        # signals. From here on, cleanup must run to completion
+        # regardless of how many more times SIGINT arrives.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

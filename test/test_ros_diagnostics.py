@@ -55,10 +55,41 @@ class TestWarnClassification:
         diag = camera_status_to_diagnostic_status("front", status)
         assert diag.level == DiagnosticStatus.WARN
 
+    def test_unconfirmed_identity_is_warn_not_ok(self):
+        """
+        Verify an unconfirmed-identity fallback rig is WARN, not OK.
+
+        A rig streaming valid frames from an unconfirmed-identity fallback
+        device (device_name_match found no match — see usb_camera.py) must
+        never classify as plain OK: that would give a downstream consumer
+        or operator watching /diagnostics no way to detect that the camera
+        behind this rig name may not be the physically intended one.
+        """
+        status = _status(identity_confirmed=False)
+        diag = camera_status_to_diagnostic_status("front", status)
+        assert diag.level == DiagnosticStatus.WARN
+        assert "identity" in diag.message.lower()
+
+    def test_unconfirmed_identity_does_not_override_error(self):
+        """
+        Verify ERROR is not downgraded to WARN by unconfirmed identity.
+
+        An already-ERROR rig (not operational) must stay ERROR, not get
+        downgraded to WARN just because identity is also unconfirmed.
+        """
+        status = _status(connected=False, identity_confirmed=False)
+        diag = camera_status_to_diagnostic_status("front", status)
+        assert diag.level == DiagnosticStatus.ERROR
+
 
 class TestOkClassification:
     def test_healthy_high_success_rate_is_ok(self):
         status = _status(frame_count=1000, dropped_frames=1)
+        diag = camera_status_to_diagnostic_status("front", status)
+        assert diag.level == DiagnosticStatus.OK
+
+    def test_confirmed_identity_is_ok(self):
+        status = _status(frame_count=1000, dropped_frames=1, identity_confirmed=True)
         diag = camera_status_to_diagnostic_status("front", status)
         assert diag.level == DiagnosticStatus.OK
 
@@ -78,6 +109,7 @@ class TestFieldMapping:
         assert values["dropped_frames"] == "1"
         assert values["fps"] == "59.90"
         assert values["interface"] == "USBCamera"
+        assert values["identity_confirmed"] == "True"
 
 
 class TestBuildDiagnosticArray:

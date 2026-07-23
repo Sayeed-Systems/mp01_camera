@@ -14,7 +14,10 @@ setup(
             ['resource/' + package_name],
         ),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/config', glob('config/*.yaml')),
+        (
+            'share/' + package_name + '/config',
+            glob('config/*.yaml') + glob('config/*.xml'),
+        ),
         ('share/' + package_name + '/launch', glob('launch/*.py')),
     ],
     install_requires=['setuptools'],

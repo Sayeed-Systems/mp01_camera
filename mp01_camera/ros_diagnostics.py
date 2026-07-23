@@ -57,6 +57,22 @@ def camera_status_to_diagnostic_status(name: str, status: CameraStatus) -> Diagn
     elif total_attempts == 0:
         diag.level = DiagnosticStatus.WARN
         diag.message = "operational but no frames captured yet"
+    elif not status.identity_confirmed:
+        # The rig is genuinely streaming valid frames — this is
+        # deliberately WARN, not ERROR — but a device_name_match fallback
+        # means the camera behind this rig name may not be the physical
+        # camera the operator/calibration file expects (see
+        # usb_camera.py's _resolve_device_index_by_name). A downstream
+        # consumer trusting "operational" alone would otherwise have no
+        # way to detect this without independently cross-checking
+        # CameraInfo/Image dimensions.
+        diag.level = DiagnosticStatus.WARN
+        diag.message = (
+            "operational, but camera identity unconfirmed: "
+            "device_name_match found no matching hardware and a "
+            "fallback device_index is in use — this may be a different "
+            "physical camera than configured"
+        )
     else:
         diag.level = DiagnosticStatus.OK
         diag.message = "operational"
@@ -66,6 +82,7 @@ def camera_status_to_diagnostic_status(name: str, status: CameraStatus) -> Diagn
         KeyValue(key="initialized", value=str(status.initialized)),
         KeyValue(key="streaming", value=str(status.streaming)),
         KeyValue(key="healthy", value=str(status.healthy)),
+        KeyValue(key="identity_confirmed", value=str(status.identity_confirmed)),
         KeyValue(key="fps", value=f"{status.fps:.2f}"),
         KeyValue(key="latency_ms", value=f"{status.latency_ms:.2f}"),
         KeyValue(key="frame_count", value=str(status.frame_count)),

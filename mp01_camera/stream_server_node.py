@@ -35,6 +35,7 @@ Does NOT
 
 import hmac
 import select
+import signal
 import socket
 import threading
 import time
@@ -474,6 +475,11 @@ def main(args=None) -> None:
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        # See camera_node.py's main() for why: a second Ctrl-C landing
+        # while destroy_node() is blocked inside self._http_thread.join()
+        # would otherwise raise a second, uncaught KeyboardInterrupt and
+        # abort the process before the HTTP server socket is closed.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

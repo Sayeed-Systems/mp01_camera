@@ -6,26 +6,32 @@ camera_node:
         interface: "usb"
         device_index: 0        # fallback only — see device_name_match below
         device_name_match: "3D Global Shutter Camera"
-        width: 1280
-        height: 480
-        # 30 fps, not the sensor's max (this camera supports up to
-        # 120fps in MJPG). This is a deliberately conservative default
-        # for flight: 30fps is a standard, well-supported rate for
-        # stereo VIO/obstacle-avoidance stacks, and it roughly halves
-        # the USB/CPU/decode budget versus 60fps — headroom that
-        # matters once this shares a flight computer with control,
-        # state estimation, and planning, especially on hardware more
-        # constrained than a bench/dev machine. This was NOT verified
-        # against the actual flight compute target (only against a
-        # dev machine) — benchmark on your real hardware with
-        # scripts/benchmark_capture_publish.py and raise it only if
-        # you've confirmed the headroom to do so.
-        fps: 30
+        # 640x240 combined (320x240 per eye after horizontal split) —
+        # NOT this camera's max resolution (it also supports up to
+        # 2560x800 MJPG), but the resolution the rig was actually
+        # stereo-calibrated at (see calibration_file below;
+        # front_stereo_calibration.yaml's image_width/height must match
+        # this exactly, or rectification/depth silently uses the wrong
+        # intrinsics for the frame size). Re-run calibration and update
+        # both this and calibration_file together before changing it.
+        width: 640
+        height: 240
+        # 60 fps — a valid discrete interval for this camera at this
+        # resolution/format (confirmed via `v4l2-ctl -d /dev/video0
+        # --list-formats-ext`: 640x240 MJPG supports
+        # 5/10/15/25/60/120/150/210). Sustained 60-75fps observed live
+        # against this hardware at this resolution.
+        fps: 60
         split_mode: "horizontal"
         frame_id_left: "front_left_camera"
         frame_id_right: "front_right_camera"
         topic_namespace: "/camera/front"
-        calibration_file: ""
+        # Real checkerboard calibration (see
+        # config/front_stereo_calibration.yaml's header for provenance).
+        # Resolved against this package's installed config/ directory at
+        # startup — see CameraNode._resolve_calibration_paths — so this
+        # relative filename works regardless of install location.
+        calibration_file: "front_stereo_calibration.yaml"
 
       landing:
         enabled: false
@@ -33,7 +39,7 @@ camera_node:
         device_index: 1
         width: 1280
         height: 480
-        fps: 30
+        fps: 60
         split_mode: "horizontal"
         frame_id_left: "landing_left_camera"
         frame_id_right: "landing_right_camera"
@@ -46,7 +52,7 @@ camera_node:
         device_index: 2
         width: 1280
         height: 480
-        fps: 30
+        fps: 60
         split_mode: "horizontal"
         frame_id_left: "rear_left_camera"
         frame_id_right: "rear_right_camera"

@@ -119,12 +119,20 @@ class StereoCamera:
     def initialize(self) -> bool:
         with self._driver_lock:
             success = self._driver.initialize()
+            # Not every driver has an identity-confirmation concept (only
+            # USBCamera's device_name_match does today) — duck-typed via
+            # getattr so CSI/dataset/rosbag drivers are unaffected and
+            # simply report the safe default of "confirmed".
+            identity_confirmed = getattr(
+                self._driver, "device_name_match_confirmed", True
+            )
 
         with self._status_lock:
             self._status.connected = success
             self._status.initialized = success
             self._status.streaming = success
             self._status.healthy = success
+            self._status.identity_confirmed = identity_confirmed
             if not success:
                 self._status.last_error = "driver failed to initialize"
 

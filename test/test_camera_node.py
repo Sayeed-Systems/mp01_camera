@@ -11,7 +11,7 @@ of touching the driver.
 """
 
 import logging
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 import rclpy
@@ -161,6 +161,129 @@ class TestHangWatchdogDoesNotDeadlockOnRealDriverHang:
             hung_thread.join(timeout=2.0)
 
 
+class TestReconnectIdentityLogging:
+    """
+    Regression coverage for Defect 1 in VALIDATION_LOG.md.
+
+    A live hardware disconnect/reconnect cycle observed against real
+    hardware showed `_capture_loop`'s reconnect path logging the same
+    plain "[front] reconnected successfully." whether the reconnect
+    found the originally-configured camera or silently fell back to a
+    completely different physical device (device_name_match found no
+    match). This must now be an explicit WARNING, not indistinguishable
+    from a normal recovery.
+    """
+
+    def test_reconnect_with_unconfirmed_identity_warns_explicitly(self, node):
+        import threading
+        import time as time_module
+
+        failing_driver = MagicMock()
+        failing_driver.__class__.__name__ = "FakeDriver"
+        failing_driver.initialize.return_value = True
+        failing_driver.is_alive.return_value = True
+        failing_driver.capture.return_value = None  # forces the reconnect path
+
+        config = StereoCameraConfig(name="front", split_mode=SplitMode.HORIZONTAL)
+        stereo_camera = StereoCamera(config=config, driver=failing_driver)
+        stereo_camera.initialize()
+
+        recovered_driver = MagicMock()
+        recovered_driver.__class__.__name__ = "FakeDriver"
+        recovered_driver.initialize.return_value = True
+        recovered_driver.is_alive.return_value = True
+        recovered_driver.device_name_match_confirmed = False  # the wrong-device case
+        recovered_driver.capture.return_value = None
+
+        real_manager = CameraManager(config={"stereo_rigs": {"front": {}}})
+        real_manager._cameras["front"] = stereo_camera
+
+        def fake_reinitialize(name):
+            new_camera = StereoCamera(config=config, driver=recovered_driver)
+            new_camera.initialize()
+            real_manager._cameras[name] = new_camera
+            return True
+
+        real_manager.reinitialize = MagicMock(side_effect=fake_reinitialize)
+        node._camera_manager = real_manager
+        node._reconnect_after_s = 0.05
+        node._image_publishers["front"] = MagicMock()
+
+        logger = MagicMock()
+        node.get_logger = MagicMock(return_value=logger)
+
+        node._stop_capture.clear()
+        t = threading.Thread(target=node._capture_loop, args=("front",), daemon=True)
+        t.start()
+        try:
+            time_module.sleep(0.3)
+        finally:
+            node._stop_capture.set()
+            t.join(timeout=2.0)
+
+        warning_messages = [call.args[0] for call in logger.warning.call_args_list]
+        assert any(
+            "could not confirm this is the originally configured camera" in m
+            for m in warning_messages
+        ), f"expected explicit identity-unconfirmed warning, got: {warning_messages}"
+
+        info_messages = [call.args[0] for call in logger.info.call_args_list]
+        assert not any("reconnected successfully" in m for m in info_messages), (
+            "an unconfirmed-identity reconnect must not use the plain "
+            "success message"
+        )
+
+    def test_reconnect_with_confirmed_identity_uses_plain_success_message(self, node):
+        import threading
+        import time as time_module
+
+        failing_driver = MagicMock()
+        failing_driver.__class__.__name__ = "FakeDriver"
+        failing_driver.initialize.return_value = True
+        failing_driver.is_alive.return_value = True
+        failing_driver.capture.return_value = None
+
+        config = StereoCameraConfig(name="front", split_mode=SplitMode.HORIZONTAL)
+        stereo_camera = StereoCamera(config=config, driver=failing_driver)
+        stereo_camera.initialize()
+
+        recovered_driver = MagicMock()
+        recovered_driver.__class__.__name__ = "FakeDriver"
+        recovered_driver.initialize.return_value = True
+        recovered_driver.is_alive.return_value = True
+        recovered_driver.device_name_match_confirmed = True  # same device recovered
+        recovered_driver.capture.return_value = None
+
+        real_manager = CameraManager(config={"stereo_rigs": {"front": {}}})
+        real_manager._cameras["front"] = stereo_camera
+
+        def fake_reinitialize(name):
+            new_camera = StereoCamera(config=config, driver=recovered_driver)
+            new_camera.initialize()
+            real_manager._cameras[name] = new_camera
+            return True
+
+        real_manager.reinitialize = MagicMock(side_effect=fake_reinitialize)
+        node._camera_manager = real_manager
+        node._reconnect_after_s = 0.05
+        node._image_publishers["front"] = MagicMock()
+
+        logger = MagicMock()
+        node.get_logger = MagicMock(return_value=logger)
+
+        node._stop_capture.clear()
+        t = threading.Thread(target=node._capture_loop, args=("front",), daemon=True)
+        t.start()
+        try:
+            time_module.sleep(0.3)
+        finally:
+            node._stop_capture.set()
+            t.join(timeout=2.0)
+
+        info_messages = [call.args[0] for call in logger.info.call_args_list]
+        assert any("reconnected successfully" in m for m in info_messages)
+
+
 class TestConfigurableTimeouts:
     def test_parameters_override_class_defaults(self):
         rclpy.init(args=[
@@ -192,3 +315,114 @@ class TestLoggingBridgeLifecycle:
             rclpy.shutdown()
 
         assert len(logger.handlers) == before
+
+
+class TestMainIgnoresSecondSigintDuringShutdown:
+    """
+    Regression coverage for a real bug found live against hardware.
+
+    A second Ctrl-C landing while destroy_node() was blocked inside a
+    capture thread's t.join(timeout=2.0) used to raise a second,
+    uncaught KeyboardInterrupt straight through destroy_node() and out
+    of main()'s finally block — aborting the process (observed as a
+    SIGABRT, confirmed via `ps` showing zero survivors only because the
+    OS killed it, not because cleanup ran) before camera.release() or
+    rclpy.shutdown() ever executed. That left /dev/video0 held open by
+    a process no longer responding to signals, and the next launch
+    failed to reopen the camera. main() must set SIGINT to be ignored
+    before cleanup starts, so a second signal can never interrupt it.
+    """
+
+    def test_sigint_is_ignored_before_destroy_node_is_called(self):
+        import signal as signal_module
+        from unittest.mock import patch
+
+        calls = []
+        fake_node = MagicMock()
+        fake_node.destroy_node.side_effect = lambda: calls.append("destroy_node")
+
+        with patch("mp01_camera.camera_node.rclpy.init"), \
+                patch("mp01_camera.camera_node.CameraNode", return_value=fake_node), \
+                patch("mp01_camera.camera_node.rclpy.spin", side_effect=KeyboardInterrupt), \
+                patch("mp01_camera.camera_node.rclpy.ok", return_value=True), \
+                patch("mp01_camera.camera_node.rclpy.shutdown") as fake_shutdown, \
+                patch("mp01_camera.camera_node.signal.signal") as fake_signal:
+            fake_signal.side_effect = lambda *a: calls.append(("signal", a))
+            fake_shutdown.side_effect = lambda: calls.append("rclpy.shutdown")
+
+            from mp01_camera.camera_node import main
+            main(args=[])
+
+        signal_call = ("signal", (signal_module.SIGINT, signal_module.SIG_IGN))
+        assert signal_call in calls, (
+            "main() never set SIGINT to be ignored before cleanup"
+        )
+        assert calls.index(signal_call) < calls.index("destroy_node"), (
+            "SIGINT must be ignored BEFORE destroy_node() starts, not after"
+        )
+        assert "rclpy.shutdown" in calls, (
+            "rclpy.shutdown() must still run after destroy_node()"
+        )
+
+
+class TestUdpBufferWarning:
+    """
+    Regression coverage for a real bug found live against hardware.
+
+    A subscriber whose socket only gets the OS default UDP buffer
+    (~208KB, well under a single ~900KB frame at this package's
+    default resolution) silently loses data — confirmed via
+    `ros2 topic echo` reporting "A message was lost!!!" repeatedly,
+    and `ros2 topic hz` showing a rate far below (and far less stable
+    than) the verified 60fps capture/publish rate, even though this
+    node's own diagnostics — which never depend on delivery, only on
+    local capture succeeding — stayed clean the whole time. This node
+    can't fix another process's socket, but it can warn loudly at
+    startup so an operator isn't left guessing why `topic hz`
+    disagrees with the diagnostics this node reports.
+    """
+
+    def test_warns_when_default_buffer_smaller_than_one_frame(self, node):
+        config = {
+            "stereo_rigs": {"front": {"enabled": True, "width": 640, "height": 480}}
+        }
+        logger = MagicMock()
+        node.get_logger = MagicMock(return_value=logger)
+
+        with patch("builtins.open", mock_open(read_data="212992\n")):
+            node._warn_if_udp_buffers_too_small(config)
+
+        logger.warning.assert_called_once()
+        assert "rmem_default" in logger.warning.call_args[0][0]
+
+    def test_no_warning_when_buffer_is_adequate(self, node):
+        config = {
+            "stereo_rigs": {"front": {"enabled": True, "width": 640, "height": 480}}
+        }
+        logger = MagicMock()
+        node.get_logger = MagicMock(return_value=logger)
+
+        with patch("builtins.open", mock_open(read_data="4194304\n")):
+            node._warn_if_udp_buffers_too_small(config)
+
+        logger.warning.assert_not_called()
+
+    def test_no_warning_when_no_rigs_enabled(self, node):
+        config = {
+            "stereo_rigs": {"front": {"enabled": False, "width": 640, "height": 480}}
+        }
+        logger = MagicMock()
+        node.get_logger = MagicMock(return_value=logger)
+
+        with patch("builtins.open", mock_open(read_data="212992\n")):
+            node._warn_if_udp_buffers_too_small(config)
+
+        logger.warning.assert_not_called()
+
+    def test_missing_proc_file_does_not_raise(self, node):
+        config = {
+            "stereo_rigs": {"front": {"enabled": True, "width": 640, "height": 480}}
+        }
+
+        with patch("builtins.open", side_effect=OSError("no such file")):
+            node._warn_if_udp_buffers_too_small(config)  # must not raise

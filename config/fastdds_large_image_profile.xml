@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+FastDDS transport profile for mp01_camera's publishers.
+
+Why this exists
+----------------
+A single left or right image at this package's default 640x480 bgr8
+is ~900KB — several times larger than the Linux default UDP socket
+buffer (SO_RCVBUF/SO_SNDBUF, typically ~208KB, well below the OS-level
+ceiling in net.core.rmem_max/wmem_max). At 60fps that default buffer
+overflows, and with BEST_EFFORT reliability (this package's deliberate
+choice — see image_publisher.py's ImagePublisher docstring — so a slow
+or absent subscriber can never backpressure the capture thread) an
+overflowed buffer means silently dropped UDP fragments, not queued or
+retried delivery. That is the actual root cause diagnosed for the
+"camera_node reports 60fps/0 drops but `ros2 topic hz` reports ~10fps"
+symptom: capture and publish() are both healthy — the loss happens
+after the data leaves this process, in the kernel socket buffer.
+
+This profile raises this node's own send-side UDP socket buffer to
+4MB (matching a common net.core.wmem_max/rmem_max ceiling — a bigger
+request is safe on systems with a smaller ceiling, since the kernel
+silently clamps SO_SNDBUF/SO_RCVBUF requests to whatever the ceiling
+actually allows rather than failing).
+
+What this does NOT fix by itself
+---------------------------------
+UDP loss can happen at either end. Measured live: fixing only this
+publisher's send buffer took a lossy ~10fps up to ~20-25fps — real,
+but well short of the full 60fps capture rate. Getting the full rate
+end-to-end requires the SUBSCRIBER (whatever node or tool receives
+these topics — including `ros2 topic hz`/`ros2 topic echo` themselves)
+to also load a profile with an adequately large receive buffer. A
+publisher cannot force that on arbitrary downstream subscribers by
+design — this file is written so it can be reused as-is on the
+subscriber side too, by pointing that process's own
+FASTRTPS_DEFAULT_PROFILES_FILE at this same file.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>mp01_large_image_udp</transport_id>
+            <type>UDPv4</type>
+            <sendBufferSize>4194304</sendBufferSize>
+            <receiveBufferSize>4194304</receiveBufferSize>
+        </transport_descriptor>
+    </transport_descriptors>
+    <participant profile_name="mp01_large_image_participant" is_default_profile="true">
+        <rtps>
+            <userTransports>
+                <transport_id>mp01_large_image_udp</transport_id>
+            </userTransports>
+            <useBuiltinTransports>false</useBuiltinTransports>
+        </rtps>
+    </participant>
+</profiles>

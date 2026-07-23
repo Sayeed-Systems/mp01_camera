@@ -21,6 +21,7 @@ Does NOT
 """
 
 import os
+import signal
 import time
 from typing import Optional
 
@@ -199,6 +200,11 @@ def main(args=None) -> None:
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
+        # See camera_node.py's main() for why: cleanup below must not be
+        # abortable by a second Ctrl-C, even though this node's own
+        # destroy_node() has no blocking call today — keeping all three
+        # of this package's node entry points consistent here.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
